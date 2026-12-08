@@ -12,6 +12,32 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def read_email_evidence(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        proof = json.loads(raw or "{}")
+        return proof if isinstance(proof, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
+def email_roles(raw_evidence):
+    """Read contemporary header provenance and tolerate older staging formats."""
+    try:
+        proof = read_email_evidence(raw_evidence)
+        boxes = proof.get("mailboxes") or []
+        roles = [box["role"] for box in boxes if isinstance(box, dict)
+                 and box.get("role") in ("From", "Reply-To", "To", "Cc", "Bcc")]
+        if not roles:
+            location = (proof.get("email_primary") or {}).get("location", "")
+            if location == "From" or location.startswith("Contact block "):
+                roles.append(location)
+        return list(dict.fromkeys(roles))
+    except (ValueError, AttributeError, TypeError):
+        return []
+
+
 def _dedup_vs_canonical(con, d: dict) -> tuple[str, list[int]]:
     """Band the staged record against canonical contacts. Human decides; we report."""
     keys = record_keys(d)
@@ -139,6 +165,10 @@ def stage_contacts(con, contacts: list[dict], *, source_type: str, source_file: 
             ))
         counts["ids"].append(cursor.lastrowid)
         counts["staged"] += 1
+    if source_email_id is not None:
+        con.executemany(
+            "INSERT OR IGNORE INTO email_staged_links (email_id, staged_contact_id, created_at)"
+            " VALUES (?, ?, ?)", [(source_email_id, sid, _now()) for sid in counts["ids"]])
     return counts
 
 

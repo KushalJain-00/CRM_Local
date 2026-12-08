@@ -786,6 +786,46 @@ async function retryFile(i) {
     loadOverview();
 }
 
+async function uploadBatches(queue, onBatch) {
+    const mib = 1024 * 1024;
+    const report = { results: [], counts: { new: 0, merged: 0, skipped: 0, error: 0 } };
+    let batch = [], bytes = 0;
+    async function flush() {
+        if (!batch.length) return;
+        const fd = new FormData();
+        batch.forEach(q => fd.append('files', q.file));
+        let rows;
+        try {
+            const response = await apiFormData('/api/intake', fd);
+            rows = batch.map((q, i) => response.results?.[i] ||
+                { file: q.file.name, status: 'ERROR', error: 'No result returned for this file' });
+            for (const key of Object.keys(report.counts)) report.counts[key] += response.counts?.[key] || 0;
+        } catch (error) {
+            rows = batch.map(q => ({ file: q.file.name, status: 'ERROR', error: error.message }));
+            report.counts.error += batch.length;
+        }
+        report.results.push(...rows);
+        onBatch(report.results.length);
+        batch = [];
+        bytes = 0;
+    }
+    for (const q of queue) {
+        const limit = (fileExt(q.file.name) === 'eml' ? 25 : 10) * mib;
+        if (q.file.size > limit) {
+            await flush();
+            report.results.push({ file: q.file.name, status: 'ERROR', error: `File exceeds ${limit / mib} MiB` });
+            report.counts.error++;
+            onBatch(report.results.length);
+            continue;
+        }
+        if (batch.length === 50 || bytes + q.file.size > 100 * mib) await flush();
+        batch.push(q);
+        bytes += q.file.size;
+    }
+    await flush();
+    return report;
+}
+
 async function startExtraction() {
     const valid = fileQueue.filter(q => q.status === 'queued');
     if (!valid.length) return;
@@ -807,9 +847,12 @@ async function startExtraction() {
     renderFileQueue();
 
     try {
-        const fd = new FormData();
-        valid.forEach(q => fd.append('files', q.file));
-        const resp = await apiFormData('/api/intake', fd);
+        const resp = await uploadBatches(valid, done => {
+            const percent = Math.round(done / valid.length * 100);
+            fill.style.width = percent + '%';
+            progressbar.setAttribute('aria-valuenow', String(percent));
+            text.textContent = `${done}/${valid.length}`;
+        });
 
         const respResults = (resp && resp.results) || [];
         let okCount = 0, failCount = 0;
@@ -1152,7 +1195,8 @@ function closeDrawer() {
 }
 
 const ADDITIONAL_CONTACT_FIELDS = [
-    ['phone_secondary', 'Secondary phone'], ['designation', 'Designation'],
+    ['email_secondary', 'Secondary email'], ['phone_secondary', 'Secondary phone'],
+    ['whatsapp', 'WhatsApp'], ['designation', 'Designation'],
     ['address', 'Address'], ['city', 'City'], ['pincode', 'Pincode'], ['website', 'Website'],
 ];
 
@@ -1167,8 +1211,10 @@ function emailSourcesHTML(sources) {
         ['staged_contact_id', 'Staged contact ID'], ['source_email_id', 'Source email ID'],
         ['source_file', 'Source file'], ['dedup_status', 'Dedup status'],
         ['pushed_to_crm', 'Pushed to CRM'], ['created_at', 'Created'],
+        ['email_role', 'Role in email'],
         ['to_emails', 'To'], ['cc_emails', 'Cc'], ['bcc_emails', 'Bcc'],
         ['source_secondary_phones', 'Secondary phones from source'],
+        ['source_secondary_emails', 'Other emails from source'],
     ];
     return `<div class="dsec"><h3>Email sources</h3>${sources.map((source, index) =>
         `<details${index === 0 ? ' open' : ''}><summary>${esc(source.source_file || 'Email source')}</summary>
@@ -1200,6 +1246,22 @@ function provenanceHTML(obj) {
     return `<div class="dsec"><h3>Provenance</h3><dl class="dgrid">
         ${fields.map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(typeof v === 'number' ? fmtInt(v) : v)}</dd>`).join('')}
     </dl></div>`;
+}
+
+function emlEvidenceHTML(c) {
+    if (c.source_type !== 'eml') return '';
+    let proof;
+    try { proof = JSON.parse(c.field_evidence || '{}'); } catch { return ''; }
+    const labels = [['name', 'Name'], ['email_primary', 'Email'], ['phone_primary', 'Phone'],
+        ['company', 'Company'], ...ADDITIONAL_CONTACT_FIELDS];
+    const rows = labels.filter(([key]) => proof?.[key]?.excerpt).map(([key, label]) =>
+        `<dt>${esc(label)}</dt><dd>${esc(proof[key].excerpt)} <small>(${esc(proof[key].location)})</small></dd>`);
+    const roles = [...new Set((proof?.mailboxes || []).map(box => box.role))];
+    if (roles.length) rows.unshift(`<dt>Role in email</dt><dd>${esc(roles.join(', '))}</dd>`);
+    if (Array.isArray(proof?.additional_emails) && proof.additional_emails.length) {
+        rows.push(`<dt>Other emails from source</dt><dd>${esc(proof.additional_emails.join(', '))}</dd>`);
+    }
+    return rows.length ? `<div class="dsec"><h3>Source evidence</h3><dl class="dgrid">${rows.join('')}</dl></div>` : '';
 }
 
 function contactCompleteness(c) {
@@ -1323,9 +1385,10 @@ function renderEmailsTable() {
     if (!tbody) return;
     const rows = S.emails;
     if (!rows.length) {
+        const q = $('#emailSearch')?.value.trim();
         tbody.innerHTML = `<tr><td colspan="4">${emptyStateHTML({
             icon: 'i-mail',
-            title: $('#emailSearch')?.value ? 'No emails match' : 'No emails yet',
+            title: q ? 'No emails match' : 'No emails yet',
             hint: q ? 'Try a different search term.' : 'Emails appear here after you extract .eml files or mailboxes.',
             ctaLabel: q ? null : 'Go to Extract',
             ctaFn: "showView('extract')",
@@ -1333,11 +1396,54 @@ function renderEmailsTable() {
         return;
     }
     tbody.innerHTML = rows.map(e => `<tr>
-        <td class="c-subject"><span class="cell" title="${esc(e.subject || '')}">${esc(e.subject || '(no subject)')}</span></td>
-        <td class="c-sender"><span class="cell" title="${esc(e.sender_name || '')}">${esc(e.sender_name || '—')}</span></td>
+        <td class="c-subject"><button type="button" class="btn-link cell" onclick="viewEmail(${Number(e.id)})">${esc(e.subject || '(no subject)')}</button></td>
+        <td class="c-sender"><span class="cell" title="${esc(e.sender_email || '')}">${esc(e.sender_name || e.sender_email || '—')}</span></td>
         <td class="c-date"><span class="cell mono" title="${esc(e.date || '')}">${esc(fmtDateTime(e.date))}</span></td>
         <td class="c-count td-num">${fmtInt(e.contact_count || 0)}</td>
     </tr>`).join('');
+}
+
+async function viewEmail(id) {
+    try {
+        const email = await api('/api/emails/' + id);
+        const envelope = [['sender_email', 'From'], ['to_emails', 'To'], ['cc_emails', 'Cc'],
+            ['bcc_emails', 'Bcc'], ['date', 'Date']].filter(([key]) => email[key]);
+        const contacts = email.related_contacts.map(c =>
+            `<li><strong>${esc(c.name || c.email || 'Contact')}</strong>
+             ${esc([c.name && c.email, c.company, c.roles.join(', ')].filter(Boolean).join(' · '))}</li>`);
+        const html = `<div class="dsec"><dl class="dgrid">${contactDetailsHTML(envelope, email)}</dl></div>
+            <div class="dsec"><h3>Related contacts (${contacts.length})</h3>
+            ${contacts.length ? '<ul class="email-participants">' + contacts.join('') + '</ul>' : 'No staged contacts'}</div>
+            <div class="dsec"><h3>Message</h3><p class="email-message">${esc(email.body_text || 'No message text')}</p></div>`;
+        openDrawer(html, { title: email.subject || '(no subject)', sub: email.file_name });
+    } catch (error) {
+        toast('Could not open email: ' + error.message, { type: 'error' });
+    }
+}
+
+async function recoverRecipients() {
+    const button = document.getElementById('recoverRecipients');
+    if (button.disabled) return;
+    button.disabled = true;
+    let afterId = 0, added = 0;
+    try {
+        let batch;
+        do {
+            button.textContent = 'Recovering…';
+            batch = await api('/api/emails/recover-recipients?after_id=' + afterId, { method: 'POST' });
+            added += batch.staged;
+            afterId = batch.after_id;
+        } while (batch.has_more);
+        toast(added ? `${fmtInt(added)} missing recipient${added === 1 ? '' : 's'} added to Staged review`
+            : 'All saved recipients are already accounted for', { type: 'success' });
+        loadEmails();
+        loadOverview();
+    } catch (error) {
+        toast('Recovery interrupted. Run it again to continue. ' + error.message, { type: 'error' });
+    } finally {
+        button.disabled = false;
+        button.textContent = 'Recover recipients';
+    }
 }
 
 const debouncedEmailSearch = debounce(loadEmails, 200);
@@ -1358,6 +1464,8 @@ function exportEmails() {
     exportRowsCSV(rows, 'emails.csv', 'emails', [
         ['Subject', e => e.subject || ''],
         ['Sender', e => e.sender_name || ''],
+        ['Sender address', e => e.sender_email || ''],
+        ['To', e => e.to_emails || ''], ['Cc', e => e.cc_emails || ''], ['Bcc', e => e.bcc_emails || ''],
         ['Date', e => e.date || ''],
         ['Contacts', e => e.contact_count || 0],
     ]);
@@ -1631,7 +1739,9 @@ function viewStagedDetail(stagedId) {
             <dt>Phone</dt><dd class="mono">${esc(c.phone_primary || '—')}</dd>
             <dt>Company</dt><dd>${esc(c.company || '—')}</dd>
             <dt>Confidence</dt><dd class="mono">${c.confidence !== undefined && c.confidence !== null && c.confidence !== '' ? esc(c.confidence) : '—'}</dd>
+            ${contactDetailsHTML(ADDITIONAL_CONTACT_FIELDS.filter(([key]) => c[key]), c)}
         </dl></div>
+        ${emlEvidenceHTML(c)}
         ${provenanceHTML(c)}
         <div class="drawer-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="closeDrawer(); editStagedContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg>Edit</button>

@@ -79,7 +79,10 @@ def _eml_sort_key(path: str) -> tuple:
     """Order by the email's own Date header; fall back to mtime then name."""
     try:
         with open(path, "rb") as fh:
-            headers = BytesHeaderParser(policy=policy.default).parse(fh)
+            # Status polling only needs the envelope. Never read an entire
+            # attachment (or an oversized malformed file) just to sort it.
+            prefix = fh.read(65536)
+        headers = BytesHeaderParser(policy=policy.default).parsebytes(prefix)
         date = headers.get("Date")
         if date:
             parsed = date.datetime if hasattr(date, "datetime") else None

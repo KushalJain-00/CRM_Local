@@ -428,18 +428,19 @@
           <div class="page-head">
             <div class="page-head-text">
               <h2>Emails</h2>
-              <p class="page-sub">Emails discovered during extraction and how many contacts they relate to.</p>
+              <p class="page-sub">Open a message to see its recipients, extracted contacts and source text.</p>
             </div>
           </div>
           <div class="toolbar">
             <div class="search-field">
               <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-              <input type="search" id="emailSearch" placeholder="Search emails…" aria-label="Search emails" oninput="searchEmails()">
+              <input type="search" id="emailSearch" placeholder="Subject, sender or recipient…" aria-label="Search emails by subject, sender or recipient" oninput="searchEmails()">
             </div>
             <div class="toolbar-spacer"></div>
             <button type="button" class="btn-icon" id="emailsDensity" onclick="toggleDensity('emailsTable')" aria-label="Toggle row density" data-tip="Density" aria-pressed="false">
               <svg class="icon"><use href="#i-rows"/></svg>
             </button>
+            <button type="button" class="btn btn-secondary" id="recoverRecipients" onclick="recoverRecipients()" title="Stage missing To, Cc and Bcc addresses from all saved emails">Recover recipients</button>
             <button type="button" class="btn btn-secondary" onclick="exportEmails()">
               <svg class="icon"><use href="#i-download"/></svg>Export
             </button>

@@ -5,7 +5,7 @@
 # folder-scan, staging approval, and contact edit compare equal.
 import re
 
-EMAIL_RE = re.compile(r"[\w.+-]+@[\w.-]+\.[a-zA-Z]{2,}")
+EMAIL_RE = re.compile(r"[\w.%+'-]+@[\w.-]+\.[a-zA-Z]{2,}")
 
 _HONORIFIC_RE = re.compile(r"^(?:mr|mrs|ms|dr|prof|shri|smt)\.?\s+")
 _LEGAL_TOKENS = frozenset({
