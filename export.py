@@ -11,6 +11,7 @@ EMAIL_SOURCE_COLUMNS = [
     ("dedup_status", "Dedup Status"), ("pushed_to_crm", "Pushed to CRM"),
     ("created_at", "Created At"), ("email_role", "Role in Email"), ("to_emails", "To"), ("cc_emails", "Cc"),
     ("bcc_emails", "Bcc"), ("source_secondary_phones", "Secondary Phones from Source"),
+    ("source_secondary_emails", "Other Emails from Source"),
 ]
 
 COLUMNS = [

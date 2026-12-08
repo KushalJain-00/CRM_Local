@@ -29,7 +29,7 @@ WEBSITE_RE = re.compile(r"(?:https?://)?(?:www\.)?([a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?
 PINCODE_RE = re.compile(r"\b\d{6}\b")
 COMPANY_RE = re.compile(
     r"\b[\w&.'’()-]+(?:[ \t]+[\w&.'’()-]+){0,10}[ \t]+"
-    r"(?:Limited|Ltd|Inc|LL[CP]|Corp(?:oration)?|GmbH|PLC|Co)\b\.?", re.I)
+    r"(?:Limited|Ltd|Inc|LL[CP]|Corp(?:oration)?|GmbH|PLC|Co(?!-))\b\.?", re.I)
 CITY_HINTS = re.compile(
     r"\b(Mumbai|Bombay|Delhi|New Delhi|Bangalore|Bengaluru|Chennai|Madras|Kolkata|Calcutta|"
     r"Pune|Hyderabad|Secunderabad|Ahmedabad|Vadodara|Baroda|Surat|Rajkot|Ankleshwar|Bharuch|"
@@ -179,6 +179,14 @@ _QUOTED_OR_SEMICOLON = re.compile(r'("(?:[^"\\]|\\.)*"|\([^()]*\)|<[^<>]*>)|;')
 
 def header_mailboxes(role, value):
     """Read each RFC mailbox, preserving display-name/address pairs and group members."""
+    # BytesParser exposes undecoded header octets as surrogate escapes.
+    # The address registry preserves those inside display names and addr_spec.
+    if re.search(r"[\udc80-\udcff]", value):
+        raw = value.encode("utf-8", "surrogateescape")
+        try:
+            value = raw.decode("utf-8")
+        except UnicodeDecodeError:
+            value = raw.decode("cp1252", "replace")
     try:
         header = policy.default.header_fetch_parse(role, value)
         if header.defects and ";" in value:
@@ -214,8 +222,21 @@ def _find_signature(body: str) -> tuple[bool, str]:
         return True, tail_text[:2500]
     return False, ""
 
-def parse_eml_bytes(raw: bytes, file_name: str) -> ParsedEml:
+def parse_eml_bytes(raw: bytes, file_name: str, *, max_content_bytes=None) -> ParsedEml:
     msg = email.message_from_bytes(raw, policy=policy.default)
+    if max_content_bytes is not None and len(raw) > max_content_bytes:
+        # Only ignored attachment bodies qualify for the larger transport
+        # allowance. Headers, MIME framing and all inline text count in full.
+        remaining = len(raw)
+        if msg.get_content_maintype() == "multipart":
+            for part in msg.walk():
+                if part.is_multipart():
+                    continue
+                if (part.get_filename() or part.get_content_disposition() == "attachment"
+                        or part.get_content_type() not in ("text/plain", "text/html")):
+                    remaining -= len(part.get_payload() or "")
+        if remaining > max_content_bytes:
+            raise ValueError(f"file too large (email content exceeds {max_content_bytes // (1024 * 1024)} MiB)")
     roles = {role.lower(): role for role in ("From", "To", "Cc", "Bcc", "Reply-To")}
     boxes = {role: [] for role in roles.values()}
     for key, value in msg.raw_items():
@@ -228,18 +249,23 @@ def parse_eml_bytes(raw: bytes, file_name: str) -> ParsedEml:
     original = _message_body(msg)
     body = re.split(
         r"^(?:-{3,}\s*(?:Forwarded message|Original Message)\s*-{3,}|Begin forwarded message:"
-        r"|From:[^\n]*\n(?:Sent|Date):|On .+ wrote:\s*$)",
+        r"|[ \t]*From:[^\n]*\n(?:[ \t\r]*\n)*[ \t]*(?:Sent|Date):|On .+ wrote:\s*$)",
         original, maxsplit=1, flags=re.I | re.M,
     )[0].strip()
     body = "\n".join(line for line in body.splitlines()
                      if not line.lstrip().startswith(">"))
     has_sig, sig = _find_signature(body)
-    if not sig and len(senders) == 1 and senders[0][1]:
+    if not sig and len(senders) == 1:
         lines = body.splitlines()[-12:]
         for index, line in enumerate(lines):
-            if line.strip().casefold() == senders[0][1].casefold() and any(s.strip() for s in lines[index + 1:]):
+            if senders[0][1] and line.strip().casefold() == senders[0][1].casefold() and any(s.strip() for s in lines[index + 1:]):
                 has_sig, sig = True, "\n".join(lines[index:])[:2500]
                 break
+            if any(m.group().casefold() == senders[0][2].casefold() for m in EMAIL_RE.finditer(line)):
+                prior = lines[max(0, index - 6):index]
+                if any(COMPANY_RE.fullmatch(s.strip(" \t,*")) for s in prior):
+                    has_sig, sig = True, "\n".join([*prior, *lines[index:]])[:2500]
+                    break
     return ParsedEml(
         file_name=file_name,
         subject=str(msg.get("Subject") or ""),

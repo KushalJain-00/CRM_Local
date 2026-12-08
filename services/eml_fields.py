@@ -10,9 +10,9 @@ from services.keys import EMAIL_RE, name_key, normalize_email, phone_key
 
 _LABELS = {
     "name": "name|full name|contact name|contact person",
-    "email": "e-?mail(?: address)?|primary e-?mail",
+    "email": "e-?mail(?: address)?|primary e-?mail|mail|e",
     "email_secondary": "(?:secondary|alternate|alternative|alt|other) e-?mail|e-?mail 2",
-    "phone_primary": r"phone(?: primary)?|primary phone|mobile|mob\.?|cell|tel(?:ephone)?\.?|contact number|direct",
+    "phone_primary": r"phone(?: primary)?|primary phone|mobile|mob\.?|cell|tel(?:ephone)?\.?|contact number|direct|m",
     "phone_secondary": "secondary phone|phone secondary|alternate phone|alt phone|office phone|landline",
     "whatsapp": r"whats\s?app|wa",
     "company": "company(?: name)?|organisation|organization|employer|firm",
@@ -37,6 +37,14 @@ _MAILBOX_LABEL = re.compile(
     r"sales team|procurement|info|invoice|admin|archive|no[ -]?reply|notification[s]?)"
     r"(?:\s+(?:team|desk|department|bot|office))?|desk|team)", re.I)
 _WEB = re.compile(r"(?:https?://|www\.)[^\s<>|]+", re.I)
+_DEPARTMENT = re.compile(
+    r"(?:dept\.?\s*(?:of\s+)?)?(?:EHS|HSE|EH&S|HR|IT|Q[AC]|admin|operations|procurement|"
+    r"purchas(?:e|ing)|sales|marketing|finance|engineering|maintenance|production|"
+    r"health\s*(?:and|&)\s*safety|human resources|quality(?: assurance| control)?)"
+    r"(?:\s+(?:dept\.?|department|team))?", re.I)
+_BUSINESS_NOUN = re.compile(
+    r"\b(?:industries|enterprises|associates|consultancy|consultants|laboratories|systems|"
+    r"technologies|solutions|manufacturing|traders|engineering works|association|chamber|group)\b", re.I)
 
 
 def header_identity(display):
@@ -54,7 +62,7 @@ def header_identity(display):
             name, company = qualifier, name
         elif _ROLE.search(qualifier) and not COMPANY_RE.search(qualifier):
             designation = qualifier
-        else:
+        elif _company_line(qualifier) and not _DEPARTMENT.fullmatch(qualifier):
             company = qualifier
     elif COMPANY_RE.fullmatch(name):
         company, name = name, ""
@@ -89,24 +97,41 @@ def evidence(value, location, confidence="high"):
     return {"excerpt": value.strip()[:500], "location": location, "confidence": confidence}
 
 
-def _signature_company(lines):
+def _signature_company(lines, sender_name, sender_email):
     """Recognize a legal name, 'Role at Company', or a company directly below a job title."""
-    after_role = False
-    for line in lines:
+    candidates = []
+    domain = normalize_email(sender_email).partition("@")[2].partition(".")[0]
+    for original in lines:
+        line = " ".join(original.strip(" \t*,_").split())
+        if re.match(r"^(?:disclaimer|confidentiality notice|formerly known as)\b", line, re.I):
+            break
+        if line.startswith("(") and line.endswith(")"):
+            line = re.sub(r"^(?:a\s+)?div(?:ision)?\.?\s+of\s+", "", line[1:-1], flags=re.I)
         if _LABEL.match(line) or SIG_DELIM.search(line) or EMAIL_RE.search(line) or _WEB.search(line):
+            candidates.append(("", original))
+            continue
+        candidates.append((line, original))
+    # A printed legal name takes precedence over nearby divisions and role labels.
+    for line, original in candidates:
+        for part in re.split(r"\s+at\s+|\s+@\s+|\s*\|\s*|,\s*", line, flags=re.I):
+            legal = COMPANY_RE.match(part)
+            if legal and _company_line(legal.group()) and not _ROLE.search(legal.group()):
+                return legal.group().strip(), original
+    after_role = False
+    for line, original in candidates:
+        if not line:
             after_role = False
             continue
-        # Split the title from the company before looking for a legal suffix.
         parts = [p.strip() for p in re.split(r"\s+at\s+|\s+@\s+|\s*\|\s*|,\s*", line, flags=re.I)]
         for index, part in enumerate(parts):
             if _ROLE.search(part) and index + 1 < len(parts):
-                candidate = parts[index + 1]
+                candidate = parts[index + 1].rstrip(".")
                 if _company_line(candidate):
-                    return candidate, line
-        if COMPANY_RE.fullmatch(line):
-            return line, line
-        if after_role and _company_line(line):
-            return line, line
+                    return candidate, original
+        if _company_line(line) and name_key(line) != name_key(sender_name):
+            printed = re.sub(r"[\W_]+", "", line.casefold())
+            if after_role or _BUSINESS_NOUN.search(line) or (len(domain) >= 4 and printed == domain):
+                return line, original
         after_role = bool(_ROLE.search(line) and len(line.split()) <= 8)
     return None, None
 
@@ -114,7 +139,8 @@ def _signature_company(lines):
 def _company_line(line):
     return (1 < len(line) <= 100 and len(line.split()) <= 10 and any(c.isalpha() for c in line)
             and not (NAME_REJECT.search(line) or _ROLE.search(line) or _PHONE.search(line)
-                     or CITY_HINTS.fullmatch(line) or ADDRESS_LINE_RE.search(line) or ":" in line
+                     or _DEPARTMENT.fullmatch(line) or CITY_HINTS.fullmatch(line) or ADDRESS_LINE_RE.search(line)
+                     or any(c in line for c in ":/@<>[]") or line.count("(") != line.count(")")
                      or line.endswith(("!", "?"))))
 
 
@@ -126,21 +152,27 @@ def extract_contact_fields(parsed, *, location="Signature"):
     fields.update(email_secondary=None, whatsapp=None)
     proof = {}
     warnings = []
-    company, company_line = _signature_company(lines) if parsed.has_signature else (None, None)
+    company, company_line = (_signature_company(lines, parsed.sender_name, parsed.sender_email)
+                             if parsed.has_signature else (None, None))
     fields["company"] = company
     if company:
         proof["company"] = evidence(company_line, location, "medium")
 
     explicit = {}
+    labelled_emails = {}
     for line in lines:
         item = _labelled(line)
         if item:
             field, value = item
             explicit.setdefault(field, {}).setdefault(value, line)
+            if field in ("email", "email_secondary"):
+                for match in EMAIL_RE.finditer(_LABEL.match(line)["value"]):
+                    labelled_emails.setdefault(normalize_email(match.group()), line)
     if not parsed.signature_block and len(explicit) < 2:
         explicit.clear()
+        labelled_emails.clear()
     for field, values in explicit.items():
-        if len(values) > 1:
+        if len(values) > 1 and field not in ("email", "email_secondary"):
             fields[field] = None
             proof.pop(field, None)
             warnings.append(f"Conflicting values for {field.replace('_', ' ')} in {location}")
@@ -170,12 +202,20 @@ def extract_contact_fields(parsed, *, location="Signature"):
         fields["name"] = None
     if parsed.sender_email:
         sender = normalize_email(parsed.sender_email)
-        if fields["email"] and fields["email"] != sender and "email" in explicit and not fields["email_secondary"]:
-            fields["email_secondary"] = fields["email"]
-            if "email" in proof:
-                proof["email_secondary"] = proof["email"]
         fields["email"] = sender
         proof.pop("email", None)
+    if labelled_emails:
+        other = [address for address in labelled_emails if address != fields["email"]]
+        if fields["email_secondary"] not in other:
+            fields["email_secondary"] = next(iter(other), None)
+        secondary = fields["email_secondary"]
+        if secondary:
+            proof["email_secondary"] = evidence(labelled_emails[secondary], location)
+        else:
+            proof.pop("email_secondary", None)
+        overflow = [a for a in other if a != secondary]
+        if overflow:
+            proof["additional_emails"] = overflow
     if not fields["company"] and "company" not in explicit:
         fields["company"] = parsed.organization or header["company"]
         if parsed.organization:
@@ -205,6 +245,7 @@ def separate_contact_blocks(parsed):
     lines = parsed.body_text.splitlines()
     kept = list(lines)
     cards = []
+    signature = " ".join(parsed.signature_block.split())
     start = None
     items = {}
 
@@ -222,7 +263,7 @@ def separate_contact_blocks(parsed):
         # Without an explicit person, an alternate address inside the sender's
         # own signature is not evidence of a second person.
         block = "\n".join(lines[start:end]).strip()
-        if not card_name and parsed.sender_email and block in parsed.signature_block:
+        if not card_name and parsed.sender_email and " ".join(block.split()) in signature:
             return
         cards.append(ParsedEml(body_text=block, file_name=parsed.file_name))
         kept[start:end] = [""] * (end - start)

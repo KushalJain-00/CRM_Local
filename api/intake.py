@@ -10,7 +10,7 @@ import config
 import pipeline
 from api import jobs
 from intake import universal_intake as _universal_intake
-from services.limits import MAX_FILE_COUNT, MAX_FILE_SIZE, MAX_TOTAL_SIZE
+from services.limits import MAX_FILE_COUNT, MAX_TOTAL_SIZE, file_size_limit
 
 router = APIRouter()
 ImportPolicy = Literal["review_first", "always_stage", "smart_import"]
@@ -30,7 +30,7 @@ async def _spool_uploads(files, directory):
             while chunk := await upload.read(64 * 1024):
                 size += len(chunk)
                 total += len(chunk)
-                if size > MAX_FILE_SIZE or total > MAX_TOTAL_SIZE:
+                if size > file_size_limit(name) or total > MAX_TOTAL_SIZE:
                     raise HTTPException(413, "Upload exceeds the per-file or batch size limit")
                 out.write(chunk)
         paths.append(str(path))
@@ -48,7 +48,7 @@ async def universal_intake(
         raise HTTPException(400, "No files provided")
     if len(files) > MAX_FILE_COUNT:
         raise HTTPException(400, f"Too many files (max {MAX_FILE_COUNT})")
-    if (any((file.size or 0) > MAX_FILE_SIZE for file in files)
+    if (any((file.size or 0) > file_size_limit(file.filename) for file in files)
             or sum(file.size or 0 for file in files) > MAX_TOTAL_SIZE):
         raise HTTPException(413, "Upload exceeds the per-file or batch size limit")
 

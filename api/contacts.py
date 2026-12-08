@@ -13,7 +13,7 @@ from pydantic import BaseModel
 import db
 from services.company_lookup import CompanyDirectory
 from services.keys import record_keys
-from services.staging import email_roles
+from services.staging import email_roles, read_email_evidence
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -59,8 +59,8 @@ def _contact_query(con, q, filter, sort, direction):
     params = []
     if q and q.strip():
         like = f"%{q.strip()}%"
-        where += " AND (name LIKE ? OR email_primary LIKE ? OR phone_primary LIKE ? OR company LIKE ?)"
-        params.extend([like, like, like, like])
+        where += " AND (name LIKE ? OR email_primary LIKE ? OR email_secondary LIKE ? OR phone_primary LIKE ? OR company LIKE ?)"
+        params.extend([like] * 5)
     order = f"{sort} {direction}, id {direction}"
     return where, params, order
 
@@ -77,7 +77,7 @@ def _email_sources(con, where, params, *, limit=-1):
                   COALESCE(s.to_emails, e.to_emails) AS to_emails,
                   COALESCE(s.cc_emails, e.cc_emails) AS cc_emails,
                   COALESCE(s.bcc_emails, e.bcc_emails) AS bcc_emails,
-                  s.phone_secondary AS source_secondary_phones
+                  s.phone_secondary AS source_secondary_phones, s.email_secondary
            FROM staged_contacts s LEFT JOIN eml_emails e ON e.id = s.source_email_id
            WHERE s.source_type = 'eml' AND s.crm_contact_id IN ("""
         + where + ") ORDER BY s.id DESC LIMIT ?", [*params, limit],
@@ -85,7 +85,14 @@ def _email_sources(con, where, params, *, limit=-1):
     sources = []
     for row in rows:
         source = dict(row)
-        source["email_role"] = ", ".join(email_roles(source.pop("field_evidence")))
+        proof = read_email_evidence(source.pop("field_evidence"))
+        source["email_role"] = ", ".join(email_roles(proof))
+        secondary = source.pop("email_secondary")
+        addresses = [secondary] if secondary else []
+        extra = proof.get("additional_emails")
+        if isinstance(extra, list):
+            addresses.extend(a for a in extra if isinstance(a, str))
+        source["source_secondary_emails"] = ", ".join(dict.fromkeys(addresses))
         sources.append(source)
     return sources
 
@@ -175,7 +182,7 @@ async def update_contact(contact_id: int, body: ContactFieldsIn):
         con.execute("BEGIN IMMEDIATE")
         live = _live_clause(con)
         row = con.execute(
-            f"SELECT id FROM contacts WHERE id = ? AND {live}", (contact_id,)).fetchone()
+            f"SELECT id, company, company_id FROM contacts WHERE id = ? AND {live}", (contact_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "contact not found")
         sets, vals = [], []
@@ -191,10 +198,10 @@ async def update_contact(contact_id: int, body: ContactFieldsIn):
             if source in fields and col in contact_cols:
                 sets.append(f"{col} = ?")
                 vals.append(keys[col])
-        if "company" in fields:
+        if "company" in fields and (fields["company"] != row["company"] or not row["company_id"]):
             sets.append("company_id = ?")
             vals.append(CompanyDirectory(con).resolve(str(fields["company"] or ""),
-                                                      now=db.now_iso()))
+                                                      fields.get("website"), now=db.now_iso()))
         vals.append(contact_id)
         con.execute(f"UPDATE contacts SET {', '.join(sets)} WHERE id = ?", vals)
         con.commit()

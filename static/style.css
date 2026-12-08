@@ -135,10 +135,8 @@
     /* tinted chips / badges: colour mixed into the surface it sits on */
     --success-bg: light-dark(color-mix(in oklch, oklch(52% 0.12 160) 10%, oklch(100% 0 0)),
                              color-mix(in oklch, oklch(74% 0.13 162) 14%, oklch(22% 0.006 260)));
-    --warning-bg: light-dark(color-mix(in oklch, oklch(55% 0.13 65) 12%, oklch(100% 0 0)),
-                             color-mix(in oklch, oklch(78% 0.13 75) 14%, oklch(22% 0.006 260)));
-    --danger-bg: light-dark(color-mix(in oklch, oklch(51% 0.19 25) 9%, oklch(100% 0 0)),
-                            color-mix(in oklch, oklch(70% 0.16 25) 14%, oklch(22% 0.006 260)));
+    --warning-bg: light-dark(oklch(94.6% 0.016 65), oklch(29.8% 0.023 75));
+    --danger-bg: light-dark(oklch(95.6% 0.017 25), oklch(28.7% 0.028 25));
     --info-bg: light-dark(color-mix(in oklch, oklch(52% 0.20 257) 9%, oklch(100% 0 0)),
                           color-mix(in oklch, oklch(78% 0.09 253) 13%, oklch(22% 0.006 260)));
     --neutral-bg: light-dark(oklch(94% 0.004 90), oklch(100% 0 0 / 8%));
@@ -312,7 +310,7 @@
     flex-direction: column;
     flex-shrink: 0;
     width: var(--sidebar-w);
-    background: linear-gradient(180deg, color-mix(in oklch, var(--surface-raised) 62%, var(--surface-base)), var(--surface-base) 72px);
+    background: var(--surface-base);
     border-right: 1px solid var(--border-subtle);
     transition: width var(--dur-base) var(--ease-enter);
     overflow: hidden;

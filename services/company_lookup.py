@@ -23,7 +23,8 @@ class CompanyDirectory:
         exact = [row for row in candidates if row[1].casefold().strip() == name.casefold()]
         # A legal-suffix variant by itself can describe a different business.
         same_site = [row for row in candidates if site and website_key(row[2]) == site]
-        matching = ([row for row in exact if row in same_site] or exact or same_site)
+        compatible = [row for row in exact if not site or not website_key(row[2])]
+        matching = [row for row in exact if row in same_site] or same_site or compatible
         if len(matching) == 1:
             return matching[0][0]
         if matching:

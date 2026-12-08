@@ -12,10 +12,20 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+def read_email_evidence(raw):
+    if isinstance(raw, dict):
+        return raw
+    try:
+        proof = json.loads(raw or "{}")
+        return proof if isinstance(proof, dict) else {}
+    except (ValueError, TypeError):
+        return {}
+
+
 def email_roles(raw_evidence):
     """Read contemporary header provenance and tolerate older staging formats."""
     try:
-        proof = json.loads(raw_evidence or "{}")
+        proof = read_email_evidence(raw_evidence)
         boxes = proof.get("mailboxes") or []
         roles = [box["role"] for box in boxes if isinstance(box, dict)
                  and box.get("role") in ("From", "Reply-To", "To", "Cc", "Bcc")]

@@ -25,7 +25,7 @@ def test_eml_source_fields_survive_approval_and_excel_export(data_dir):
         uploaded = client.post("/api/intake", files={"files": ("Example.eml", EML)}).json()
         assert uploaded["results"][0]["status"] == "OK"
         assert client.get(f'/api/jobs/{uploaded["job_id"]}').json()["state"] == "done"
-        row = client.get("/api/staged-contacts").json()["rows"][0]
+        row = client.get("/api/staged-contacts?q=alex@example.com").json()["rows"][0]
         patch = client.patch(f'/api/staged-contacts/{row["id"]}', json={"fields": {
             "phone_primary": "9876543210", "phone_secondary": "9000000001, 9000000002",
             "company": "Example Ltd", "designation": "Engineer", "address": "10 Example Street",
@@ -74,7 +74,8 @@ def test_local_only_and_smart_import_use_saved_policy(data_dir, monkeypatch):
             assert response["results"][0]["imported"] == expected
         response = client.post("/api/intake", files={"files": ("source.eml", EML)}).json()
         assert response["results"][0]["status"] == "OK"
-        assert client.get("/api/contacts").json()["total"] == 1
+        assert {r["email_primary"] for r in client.get("/api/contacts").json()["rows"]} == {
+            "alex@example.com", "review@example.com", "team@example.com", "archive@example.com"}
         assert client.get("/api/staged-contacts/dedup-check", params={"email": "alex@example.com"}).json()["is_duplicate"]
 
 
@@ -165,7 +166,7 @@ def test_approval_creates_new_contact_when_previous_match_was_deleted(data_dir):
         for _ in range(2):
             uploaded = client.post("/api/intake", files={"files": ("example.eml", EML)}).json()
             assert uploaded["results"][0]["status"] == "OK"
-            row = max(client.get("/api/staged-contacts").json()["rows"], key=lambda row: row["id"])
+            row = max(client.get("/api/staged-contacts?q=alex@example.com").json()["rows"], key=lambda row: row["id"])
             assert client.post(f'/api/staged-contacts/{row["id"]}/approve').json()["approved"] == 1
             recent = client.get("/api/contacts").json()["rows"][0]
             ids.append(recent["id"])
@@ -188,7 +189,7 @@ def test_labelled_eml_populates_screenshot_fields_in_staging(data_dir):
     with TestClient(app) as client:
         result = client.post("/api/intake", files={"files": ("labelled.eml", message)}).json()
         assert result["results"][0]["status"] == "OK"
-        row = client.get("/api/staged-contacts").json()["rows"][0]
+        row = client.get("/api/staged-contacts?q=alex@example.com").json()["rows"][0]
         assert {key: row[key] for key in (
             "name", "email", "company", "designation", "phone_primary", "phone_secondary",
             "address", "city", "pincode", "website", "source_file", "to_emails", "cc_emails", "bcc_emails",

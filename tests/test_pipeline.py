@@ -45,15 +45,14 @@ def test_scan_processes_eml_and_pushes_to_crm(data_dir, tmp_path, monkeypatch):
     # D-007: intake/scan stages; canonical contacts are written only at approval.
     assert counts["emails"] == 1
     assert counts["crm"] == 0
-    assert counts["staged"] == 2
+    assert counts["staged"] == 3
 
     con = db.connect("eml")
-    row = con.execute(
-        "SELECT * FROM staged_contacts WHERE source_type = 'eml'").fetchone()
-    assert row["email_key"] == "vikram@example.com"
-    assert row["import_status"] == "NOT_IMPORTED"
-    links = con.execute("SELECT * FROM email_staged_links").fetchall()
-    assert len(links) == 1
+    rows = con.execute("SELECT * FROM staged_contacts WHERE source_type = 'eml'").fetchall()
+    assert {row["email_key"] for row in rows} == {"vikram@example.com", "sales@acme.com"}
+    assert all(row["import_status"] == "NOT_IMPORTED" for row in rows)
+    links = con.execute("SELECT staged_contact_id FROM email_staged_links").fetchall()
+    assert {link[0] for link in links} == {row["id"] for row in rows}
     con.close()
 
 def test_second_scan_is_a_no_op(data_dir, tmp_path, monkeypatch):

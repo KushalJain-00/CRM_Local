@@ -50,35 +50,35 @@
       "fabrication": []
     },
     "sig.eml": {
-      "expected": 1,
+      "expected": 3,
       "found": 3,
-      "matched": 1,
+      "matched": 3,
       "fields": {},
       "fabrication": []
     },
     "forwarded.eml": {
-      "expected": 1,
+      "expected": 2,
       "found": 2,
-      "matched": 1,
+      "matched": 2,
       "fields": {},
       "fabrication": []
     },
     "role.eml": {
-      "expected": 1,
+      "expected": 2,
       "found": 2,
-      "matched": 1,
+      "matched": 2,
       "fields": {},
       "fabrication": []
     }
   },
   "fields": {
     "name": {
-      "tp": 17,
+      "tp": 18,
       "fp": 0,
       "fn": 0
     },
     "email_primary": {
-      "tp": 16,
+      "tp": 20,
       "fp": 0,
       "fn": 0
     },
@@ -88,8 +88,8 @@
       "fn": 0
     },
     "company": {
-      "tp": 9,
-      "fp": 1,
+      "tp": 10,
+      "fp": 0,
       "fn": 0
     },
     "city": {

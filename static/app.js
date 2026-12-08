@@ -786,6 +786,46 @@ async function retryFile(i) {
     loadOverview();
 }
 
+async function uploadBatches(queue, onBatch) {
+    const mib = 1024 * 1024;
+    const report = { results: [], counts: { new: 0, merged: 0, skipped: 0, error: 0 } };
+    let batch = [], bytes = 0;
+    async function flush() {
+        if (!batch.length) return;
+        const fd = new FormData();
+        batch.forEach(q => fd.append('files', q.file));
+        let rows;
+        try {
+            const response = await apiFormData('/api/intake', fd);
+            rows = batch.map((q, i) => response.results?.[i] ||
+                { file: q.file.name, status: 'ERROR', error: 'No result returned for this file' });
+            for (const key of Object.keys(report.counts)) report.counts[key] += response.counts?.[key] || 0;
+        } catch (error) {
+            rows = batch.map(q => ({ file: q.file.name, status: 'ERROR', error: error.message }));
+            report.counts.error += batch.length;
+        }
+        report.results.push(...rows);
+        onBatch(report.results.length);
+        batch = [];
+        bytes = 0;
+    }
+    for (const q of queue) {
+        const limit = (fileExt(q.file.name) === 'eml' ? 25 : 10) * mib;
+        if (q.file.size > limit) {
+            await flush();
+            report.results.push({ file: q.file.name, status: 'ERROR', error: `File exceeds ${limit / mib} MiB` });
+            report.counts.error++;
+            onBatch(report.results.length);
+            continue;
+        }
+        if (batch.length === 50 || bytes + q.file.size > 100 * mib) await flush();
+        batch.push(q);
+        bytes += q.file.size;
+    }
+    await flush();
+    return report;
+}
+
 async function startExtraction() {
     const valid = fileQueue.filter(q => q.status === 'queued');
     if (!valid.length) return;
@@ -807,9 +847,12 @@ async function startExtraction() {
     renderFileQueue();
 
     try {
-        const fd = new FormData();
-        valid.forEach(q => fd.append('files', q.file));
-        const resp = await apiFormData('/api/intake', fd);
+        const resp = await uploadBatches(valid, done => {
+            const percent = Math.round(done / valid.length * 100);
+            fill.style.width = percent + '%';
+            progressbar.setAttribute('aria-valuenow', String(percent));
+            text.textContent = `${done}/${valid.length}`;
+        });
 
         const respResults = (resp && resp.results) || [];
         let okCount = 0, failCount = 0;
@@ -1171,6 +1214,7 @@ function emailSourcesHTML(sources) {
         ['email_role', 'Role in email'],
         ['to_emails', 'To'], ['cc_emails', 'Cc'], ['bcc_emails', 'Bcc'],
         ['source_secondary_phones', 'Secondary phones from source'],
+        ['source_secondary_emails', 'Other emails from source'],
     ];
     return `<div class="dsec"><h3>Email sources</h3>${sources.map((source, index) =>
         `<details${index === 0 ? ' open' : ''}><summary>${esc(source.source_file || 'Email source')}</summary>
@@ -1214,6 +1258,9 @@ function emlEvidenceHTML(c) {
         `<dt>${esc(label)}</dt><dd>${esc(proof[key].excerpt)} <small>(${esc(proof[key].location)})</small></dd>`);
     const roles = [...new Set((proof?.mailboxes || []).map(box => box.role))];
     if (roles.length) rows.unshift(`<dt>Role in email</dt><dd>${esc(roles.join(', '))}</dd>`);
+    if (Array.isArray(proof?.additional_emails) && proof.additional_emails.length) {
+        rows.push(`<dt>Other emails from source</dt><dd>${esc(proof.additional_emails.join(', '))}</dd>`);
+    }
     return rows.length ? `<div class="dsec"><h3>Source evidence</h3><dl class="dgrid">${rows.join('')}</dl></div>` : '';
 }
 

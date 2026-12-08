@@ -6,6 +6,7 @@ from . import ExtractionResult, NormalizedContact, eml_to_normalized
 from services.eml_fields import evidence, extract_contact_fields, header_identity, separate_contact_blocks
 from services.eml_processor import parse_eml_bytes
 from services.keys import normalize_email
+from services.limits import MAX_EML_SIZE, MAX_FILE_SIZE
 
 
 def header_contacts(participants, source_file):
@@ -35,6 +36,9 @@ def _add_fields(contact, fields, proof):
             contact.field_origin[key] = "local"
             if key in proof:
                 contact.field_evidence[key] = proof[key]
+    if proof.get("additional_emails"):
+        current = contact.field_evidence.get("additional_emails", [])
+        contact.field_evidence["additional_emails"] = list(dict.fromkeys([*current, *proof["additional_emails"]]))
 
 
 def extract_message(parsed):
@@ -52,6 +56,12 @@ def extract_message(parsed):
         fields, proof, issues = extract_contact_fields(sender)
         warnings.extend(issues)
         if sender_contact:
+            # A company printed in the sender's signature or Organization
+            # header is stronger evidence than a shorthand display-name suffix.
+            if fields["company"] and "company" in proof:
+                sender_contact.company = fields["company"]
+                sender_contact.field_evidence["company"] = proof["company"]
+                sender_contact.field_origin["company"] = "local"
             _add_fields(sender_contact, fields, proof)
         elif any(fields.get(key) for key in ("name", "email", "phone_primary")):
             sender_contact = eml_to_normalized(fields, None, source_file=parsed.file_name)
@@ -100,6 +110,10 @@ class EmlAdapter:
     async def extract(self, file_path: str) -> ExtractionResult:
         path = Path(file_path)
         try:
-            return extract_message(parse_eml_bytes(path.read_bytes(), path.name))
+            with path.open("rb") as source:
+                raw = source.read(MAX_EML_SIZE + 1)
+            if len(raw) > MAX_EML_SIZE:
+                raise ValueError(f"file too large (max {MAX_EML_SIZE // (1024 * 1024)} MiB including attachments)")
+            return extract_message(parse_eml_bytes(raw, path.name, max_content_bytes=MAX_FILE_SIZE))
         except Exception as exc:
             return ExtractionResult(warnings=[str(exc)], error=str(exc), adapter="eml", local_only=True)

@@ -16,6 +16,7 @@ import db
 import llm
 from services import staging
 from services.approval import approve_ids
+from services.contract import SCHEMA_VERSION, validate_extraction_result
 from services.dedup import UNIQUE
 from services.keys import record_keys
 from services.adapters import get_adapter, NormalizedContact
@@ -23,7 +24,7 @@ from services.eml_processor import FIELD_KEYS, build_llm_prompt
 from services.prompts import store as prompt_store
 from services.eml_fields import evidence
 from services.ai_assist import assist_document
-from services.limits import MAX_FILE_SIZE
+from services.limits import file_size_limit
 
 
 @dataclass
@@ -94,18 +95,28 @@ def _grounded_eml(payload, parsed):
     if not isinstance(payload, dict) or set(payload) != set(FIELD_KEYS):
         return False
     sender = f"{parsed.sender_name[:100]} {parsed.sender_email[:254]}"
-    source = " ".join((parsed.signature_block or parsed.body_text[:2500]).casefold().split())
+    source = " ".join((parsed.signature_block or parsed.body_text or "")[:2500].casefold().split())
     sender = " ".join(sender.casefold().split())
+    fields = {}
+    proof = {}
     for key, value in payload.items():
         if value is None:
             continue
         if not isinstance(value, str) or not value.strip() or len(value) > 500:
             return False
         values = value.split(",") if key == "phone_secondary" else [value]
-        evidence = f"{sender} {source}" if key in ("name", "email") else source
-        if any(not part.strip() or " ".join(part.casefold().split()) not in evidence for part in values):
+        context = f"{sender} {source}" if key in ("name", "email") else source
+        if any(not part.strip() or " ".join(part.casefold().split()) not in context for part in values):
             return False
-    return True
+        field = {"email": "email_primary", "company": "company_name", "designation": "position"}.get(key, key)
+        fields[field] = value
+        proof[field] = evidence(value, "Sender enrichment", "low")
+    # Preserve the editable ten-field sender prompt while admitting its
+    # result through the same evidence contract as all other model output.
+    contact = {**fields, "field_evidence": proof, "confidence": "low"}
+    document = {"schema_version": SCHEMA_VERSION, "source_type": "eml", "contacts": [contact],
+                "companies": [], "emails": [], "call_logs": [], "warnings": [], "unmapped_fields": []}
+    return validate_extraction_result(document, "eml")[0] is not None
 
 
 async def _enrich_sender(result, chain, cfg, warnings):
@@ -157,8 +168,9 @@ async def process_source(con, path: str, *, chain: list | None = None,
     policy = policy or cfg.get("import_policy", "review_first")
     writing = False
     try:
-        if os.path.getsize(path) > MAX_FILE_SIZE:
-            raise ValueError(f"file too large (max {MAX_FILE_SIZE // (1024 * 1024)}MB)")
+        size_limit = file_size_limit(name)
+        if os.path.getsize(path) > size_limit:
+            raise ValueError(f"file too large (max {size_limit // (1024 * 1024)} MiB)")
 
         adapter = get_adapter(path)
         if adapter is None:
