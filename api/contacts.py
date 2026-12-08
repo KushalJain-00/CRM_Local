@@ -11,7 +11,9 @@ from export import contacts_to_xlsx
 from pydantic import BaseModel
 
 import db
+from services.company_lookup import CompanyDirectory
 from services.keys import record_keys
+from services.staging import email_roles
 
 logger = logging.getLogger(__name__)
 router = APIRouter()
@@ -70,14 +72,22 @@ def _email_sources(con, where, params, *, limit=-1):
     if not has_staging:
         return []
     rows = con.execute(
-        """SELECT crm_contact_id, id AS staged_contact_id, source_email_id, source_file,
-                  dedup_status, pushed_to_crm, created_at, to_emails, cc_emails, bcc_emails,
-                  phone_secondary AS source_secondary_phones
-           FROM staged_contacts
-           WHERE source_type = 'eml' AND crm_contact_id IN ("""
-        + where + ") ORDER BY id DESC LIMIT ?", [*params, limit],
+        """SELECT s.crm_contact_id, s.id AS staged_contact_id, s.source_email_id, s.source_file,
+                  s.dedup_status, s.pushed_to_crm, s.created_at, s.field_evidence,
+                  COALESCE(s.to_emails, e.to_emails) AS to_emails,
+                  COALESCE(s.cc_emails, e.cc_emails) AS cc_emails,
+                  COALESCE(s.bcc_emails, e.bcc_emails) AS bcc_emails,
+                  s.phone_secondary AS source_secondary_phones
+           FROM staged_contacts s LEFT JOIN eml_emails e ON e.id = s.source_email_id
+           WHERE s.source_type = 'eml' AND s.crm_contact_id IN ("""
+        + where + ") ORDER BY s.id DESC LIMIT ?", [*params, limit],
     )
-    return [dict(row) for row in rows]
+    sources = []
+    for row in rows:
+        source = dict(row)
+        source["email_role"] = ", ".join(email_roles(source.pop("field_evidence")))
+        sources.append(source)
+    return sources
 
 
 @router.get("/contacts")
@@ -162,6 +172,7 @@ async def update_contact(contact_id: int, body: ContactFieldsIn):
         raise HTTPException(422, "no fields to update")
     con = db.connect()
     try:
+        con.execute("BEGIN IMMEDIATE")
         live = _live_clause(con)
         row = con.execute(
             f"SELECT id FROM contacts WHERE id = ? AND {live}", (contact_id,)).fetchone()
@@ -180,6 +191,10 @@ async def update_contact(contact_id: int, body: ContactFieldsIn):
             if source in fields and col in contact_cols:
                 sets.append(f"{col} = ?")
                 vals.append(keys[col])
+        if "company" in fields:
+            sets.append("company_id = ?")
+            vals.append(CompanyDirectory(con).resolve(str(fields["company"] or ""),
+                                                      now=db.now_iso()))
         vals.append(contact_id)
         con.execute(f"UPDATE contacts SET {', '.join(sets)} WHERE id = ?", vals)
         con.commit()

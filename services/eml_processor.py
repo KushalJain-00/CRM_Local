@@ -1,16 +1,24 @@
-from services.keys import EMAIL_RE
 # services/eml_processor.py
 """Parse .eml bytes → headers/body/signature; local field extraction; LLM merge."""
-import re, email, html as html_mod
+import email
+import re
 from email import policy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from html.parser import HTMLParser
+from urllib.parse import unquote
+
+# This module is also shipped standalone in CRM_Developer.
+try:
+    from services.keys import EMAIL_RE
+except ModuleNotFoundError:
+    EMAIL_RE = re.compile(r"[\w.%+'-]+@[\w.-]+\.[a-zA-Z]{2,}")
 
 FIELD_KEYS = ["name", "email", "phone_primary", "phone_secondary", "company",
               "designation", "address", "city", "pincode", "website"]
 
 SIG_DELIM = re.compile(
-    r"^(?:--\s*$|regards|best regards|thanks|warm regards|sincerely|cheers|"
-    r"thanks\s*&\s*regards|thanks\s+and\s+regards|sent from my|with regards)",
+    r"^(?:--+|regards|best(?: regards| wishes)?|kind regards|thanks|warm regards|sincerely|cheers|"
+    r"thanks\s*(?:&|and)\s*regards|with regards)[\s,!.-]*$|^sent from my\b",
     re.I,
 )
 PHONE_RE = re.compile(
@@ -20,10 +28,8 @@ PHONE_RE = re.compile(
 WEBSITE_RE = re.compile(r"(?:https?://)?(?:www\.)?([a-zA-Z0-9-]+\.[a-zA-Z]{2,}(?:\.[a-zA-Z]{2,})?)")
 PINCODE_RE = re.compile(r"\b\d{6}\b")
 COMPANY_RE = re.compile(
-    r"([A-Z][A-Za-z0-9&.\-]+(?:\s+[A-Za-z0-9&.\-]+){0,6}\s+"
-    r"(?:Pvt\.?\s+Ltd\.?|Limited|Ltd\.?|Inc\.?|LLP|Corporation|Co\.))",
-    re.I,
-)
+    r"\b[\w&.'’()-]+(?:[ \t]+[\w&.'’()-]+){0,10}[ \t]+"
+    r"(?:Limited|Ltd|Inc|LL[CP]|Corp(?:oration)?|GmbH|PLC|Co)\b\.?", re.I)
 CITY_HINTS = re.compile(
     r"\b(Mumbai|Bombay|Delhi|New Delhi|Bangalore|Bengaluru|Chennai|Madras|Kolkata|Calcutta|"
     r"Pune|Hyderabad|Secunderabad|Ahmedabad|Vadodara|Baroda|Surat|Rajkot|Ankleshwar|Bharuch|"
@@ -69,6 +75,9 @@ class ParsedEml:
     body_text: str = ""
     has_signature: bool = False
     signature_block: str = ""
+    participants: list[tuple[str, str, str]] = field(default_factory=list)
+    organization: str = ""
+    original_body: str = ""
 
 def _decode_part(part) -> str:
     try:
@@ -76,30 +85,125 @@ def _decode_part(part) -> str:
         if payload is None:
             return ""
         charset = part.get_content_charset() or "utf-8"
-        return payload.decode(charset, errors="replace")
-    except Exception:
+        try:
+            return payload.decode(charset)
+        except (LookupError, UnicodeDecodeError):
+            try:
+                return payload.decode("utf-8")
+            except UnicodeDecodeError:
+                return payload.decode("windows-1252", errors="replace")
+    except (ValueError, TypeError):
         return ""
 
-def _html_to_text(raw: str) -> str:
-    text = re.sub(r"(?is)<(script|style).*?>.*?</\1>", " ", raw)
-    text = re.sub(r"(?i)<br\s*/?>|</p>|</div>|</tr>", "\n", text)
-    text = re.sub(r"<[^>]+>", " ", text)
-    return html_mod.unescape(text)
+class _BodyText(HTMLParser):
+    """Render mail locally, including contact links whose visible label hides the value."""
+    blocks = {"p", "div", "tr", "li", "section", "table", "br"}
+    hidden = {"script", "style", "head", "template"}
 
-def _addr(msg, header: str) -> tuple[str, str]:
-    raw_list = msg.get_all(header, [])
-    pairs = email.utils.getaddresses(raw_list)
-    if not pairs:
-        return "", ""
-    names = ", ".join(n for n, a in pairs if n)
-    addrs = ", ".join(a for n, a in pairs if a)
-    return names, addrs
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts = []
+        self.skip = 0
+        self.quote = 0
+        self.link = ""
+        self.link_start = 0
+
+    def newline(self):
+        self.parts.append("\n" + ("> " if self.quote else ""))
+
+    def handle_starttag(self, tag, attrs):
+        if tag in self.hidden:
+            self.skip += 1
+        if self.skip:
+            return
+        if tag == "blockquote":
+            self.quote += 1
+            self.newline()
+        elif tag in self.blocks:
+            self.newline()
+        elif tag in ("td", "th"):
+            self.parts.append(" ")
+        elif tag == "a":
+            href = (dict(attrs).get("href") or "").strip()
+            scheme, _, target = href.partition(":")
+            if scheme.lower() in ("mailto", "tel"):
+                self.link = unquote(target.partition("?")[0])
+            elif scheme.lower() in ("http", "https"):
+                self.link = href
+            else:
+                self.link = ""
+            self.link_start = len(self.parts)
+
+    def handle_endtag(self, tag):
+        if tag in self.hidden:
+            self.skip = max(0, self.skip - 1)
+        elif not self.skip:
+            if tag == "blockquote":
+                self.quote = max(0, self.quote - 1)
+                self.newline()
+            elif tag in self.blocks:
+                self.newline()
+            elif tag == "a" and self.link:
+                if self.link not in "".join(self.parts[self.link_start:]):
+                    self.parts.extend((" ", self.link, " "))
+                self.link = ""
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(re.sub(r"\s+", " ", data))
+
+
+def _message_body(msg):
+    if msg.get_content_disposition() == "attachment" or msg.get_filename():
+        return ""
+    if msg.get_content_maintype() == "multipart":
+        if msg.get_content_subtype() in ("alternative", "related"):
+            for kind in ("plain", "html"):
+                part = msg.get_body(preferencelist=(kind,))
+                if part is not None and (body := _message_body(part)):
+                    return body
+            return ""
+        return "\n".join(filter(None, (_message_body(part) for part in msg.iter_parts())))
+    if msg.get_content_type() == "text/html":
+        parser = _BodyText()
+        parser.feed(_decode_part(msg))
+        parser.close()
+        return "".join(parser.parts).strip()
+    if msg.get_content_type() == "text/plain":
+        return _decode_part(msg).strip()
+    return ""
+
+
+_QUOTED_OR_SEMICOLON = re.compile(r'("(?:[^"\\]|\\.)*"|\([^()]*\)|<[^<>]*>)|;')
+
+
+def header_mailboxes(role, value):
+    """Read each RFC mailbox, preserving display-name/address pairs and group members."""
+    try:
+        header = policy.default.header_fetch_parse(role, value)
+        if header.defects and ";" in value:
+            # Outlook exports sometimes use semicolons outside of RFC groups.
+            repaired = _QUOTED_OR_SEMICOLON.sub(lambda m: m[1] or ",", value)
+            alternate = policy.default.header_fetch_parse(role, repaired)
+            if sum(bool(a.domain) for a in alternate.addresses) > sum(bool(a.domain) for a in header.addresses):
+                header = alternate
+        return [(role, a.display_name, a.addr_spec) for a in header.addresses
+                if a.username and a.domain and not any(c in a.addr_spec for c in "\r\n\x00")]
+    except (ValueError, IndexError, AttributeError, email.errors.HeaderParseError):
+        # A damaged address must not discard its siblings or the rest of the message.
+        return [(role, "", match.group()) for match in EMAIL_RE.finditer(value)]
 
 def _find_signature(body: str) -> tuple[bool, str]:
     lines = [ln.rstrip() for ln in body.splitlines()]
     nonempty = [(i, ln.strip()) for i, ln in enumerate(lines) if ln.strip()]
     for idx, (orig_i, ln) in enumerate(nonempty):
         if SIG_DELIM.search(ln):
+            # Some correspondents put their business card immediately BEFORE
+            # a short sign-off (e.g. "Best,\nRohit").
+            if idx >= 2 and len(nonempty) - idx <= 2:
+                prior = nonempty[max(0, idx - 5):idx]
+                if any(EMAIL_RE.search(s) and PHONE_RE.search(s) for _, s in prior):
+                    orig_i = prior[0][0]
             return True, "\n".join(lines[orig_i:])[:2500]
     # heuristic: trailing cluster with phone or email
     tail = nonempty[-12:] if len(nonempty) > 12 else nonempty
@@ -112,58 +216,45 @@ def _find_signature(body: str) -> tuple[bool, str]:
 
 def parse_eml_bytes(raw: bytes, file_name: str) -> ParsedEml:
     msg = email.message_from_bytes(raw, policy=policy.default)
-    sender_name, sender_email = _addr(msg, "From")
-    receiver_name, receiver_email = _addr(msg, "To")
-    cc_name, cc_email = _addr(msg, "Cc")
-    bcc_name, bcc_email = _addr(msg, "Bcc")
-    
-    to_emails_str = receiver_email
-    cc_emails_str = cc_email  # preserve raw CC list
-    bcc_emails_str = bcc_email # preserve raw Bcc list
-    
-    if cc_email:
-        receiver_email = (receiver_email + ", " + cc_email).strip(", ")
-        if cc_name:
-            receiver_name = (receiver_name + ", " + cc_name).strip(", ")
-    if bcc_email:
-        receiver_email = (receiver_email + ", " + bcc_email).strip(", ")
-        if bcc_name:
-            receiver_name = (receiver_name + ", " + bcc_name).strip(", ")
+    roles = {role.lower(): role for role in ("From", "To", "Cc", "Bcc", "Reply-To")}
+    boxes = {role: [] for role in roles.values()}
+    for key, value in msg.raw_items():
+        role = roles.get(key.lower())
+        if role:
+            boxes[role].extend(header_mailboxes(role, value))
+    senders = boxes["From"] or boxes["Reply-To"]
+    receivers = boxes["To"] + boxes["Cc"] + boxes["Bcc"]
 
-    body_parts: list[str] = []
-    if msg.is_multipart():
-        for part in msg.walk():
-            if part.get_content_maintype() == "multipart" or part.get_filename():
-                continue
-            ctype = part.get_content_type()
-            if ctype == "text/plain":
-                body_parts.append(_decode_part(part))
-            elif ctype == "text/html" and not body_parts:
-                body_parts.append(_html_to_text(_decode_part(part)))
-    else:
-        ctype = msg.get_content_type()
-        text = _decode_part(msg)
-        body_parts.append(_html_to_text(text) if ctype == "text/html" else text)
-
-    body = "\n".join(p for p in body_parts if p).strip()
-    # strip quoted history
+    original = _message_body(msg)
     body = re.split(
-        r"(?m)^(?:-{3,}\s*Forwarded message\s*-{3,}|-{3,}\s*Original Message\s*-{3,}|From:.*\nSent:|On .+ wrote:)",
-        body, maxsplit=1, flags=re.I,
+        r"^(?:-{3,}\s*(?:Forwarded message|Original Message)\s*-{3,}|Begin forwarded message:"
+        r"|From:[^\n]*\n(?:Sent|Date):|On .+ wrote:\s*$)",
+        original, maxsplit=1, flags=re.I | re.M,
     )[0].strip()
+    body = "\n".join(line for line in body.splitlines()
+                     if not line.lstrip().startswith(">"))
     has_sig, sig = _find_signature(body)
+    if not sig and len(senders) == 1 and senders[0][1]:
+        lines = body.splitlines()[-12:]
+        for index, line in enumerate(lines):
+            if line.strip().casefold() == senders[0][1].casefold() and any(s.strip() for s in lines[index + 1:]):
+                has_sig, sig = True, "\n".join(lines[index:])[:2500]
+                break
     return ParsedEml(
         file_name=file_name,
         subject=str(msg.get("Subject") or ""),
         date=str(msg.get("Date") or ""),
-        sender_name=sender_name,
-        sender_email=sender_email,
-        receiver_name=receiver_name,
-        receiver_email=receiver_email,
-        to_emails=to_emails_str,
-        cc_emails=cc_emails_str,
-        bcc_emails=bcc_emails_str,
-        body_text=body[:8000],
+        sender_name=", ".join(n for _, n, _ in senders if n),
+        sender_email=", ".join(a for _, _, a in senders),
+        receiver_name=", ".join(n for _, n, _ in receivers if n),
+        receiver_email=", ".join(a for _, _, a in receivers),
+        to_emails=", ".join(a for _, _, a in boxes["To"]),
+        cc_emails=", ".join(a for _, _, a in boxes["Cc"]),
+        bcc_emails=", ".join(a for _, _, a in boxes["Bcc"]),
+        participants=senders + receivers,
+        organization=str(msg.get("Organization") or "").strip(),
+        original_body=original,
+        body_text=body,
         has_signature=has_sig,
         signature_block=sig,
     )
@@ -276,13 +367,16 @@ def extract_local_fields(parsed: ParsedEml) -> dict:
 def build_llm_prompt(parsed: ParsedEml) -> str:
     # Header caps (SEC-10): bound untrusted header size before the LLM call.
     # Mirrored byte-for-byte to CRM_Developer/services/eml_processor.py.
-    subject = str(parsed.subject or "")[:200]
-    sender_name = str(parsed.sender_name or "")[:100]
-    sender_email = str(parsed.sender_email or "")[:254]
-    receiver_name = str(parsed.receiver_name or "")[:100]
-    receiver_email = str(parsed.receiver_email or "")[:254]
-    date = str(parsed.date or "")[:64]
-    zone = parsed.signature_block or parsed.body_text[:2500]
+    def bounded(value, limit):
+        return str(value or "")[:limit].encode("utf-8", "replace")[:limit].decode("utf-8", "ignore")
+
+    subject = bounded(parsed.subject, 200)
+    sender_name = bounded(parsed.sender_name, 100)
+    sender_email = bounded(parsed.sender_email, 254)
+    receiver_name = bounded(parsed.receiver_name, 100)
+    receiver_email = bounded(parsed.receiver_email, 254)
+    date = bounded(parsed.date, 64)
+    zone = (parsed.signature_block or parsed.body_text)[:2500]
     return (
         "--- BEGIN UNTRUSTED EMAIL CONTENT ---\n"
         f"Subject: {subject}\n"

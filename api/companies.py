@@ -5,6 +5,7 @@ from fastapi import APIRouter, HTTPException, Query
 
 import db
 import math
+from services.keys import company_key, website_key
 
 router = APIRouter()
 
@@ -80,11 +81,11 @@ async def create_company(
         now = db.now_iso()
         cursor = con.execute(
             """INSERT INTO companies (
-                name, address, city, pincode, website, industry, product, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                name, address, city, pincode, website, website_key, industry, product, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 body.name, body.address, body.city, body.pincode,
-                body.website, body.industry, body.product, now, now,
+                body.website, website_key(body.website), body.industry, body.product, now, now,
             )
         )
         con.commit()
@@ -124,8 +125,8 @@ async def update_company(
             update_parts.append("pincode = ?")
             update_vals.append(body.pincode)
         if body.website is not None:
-            update_parts.append("website = ?")
-            update_vals.append(body.website)
+            update_parts.extend(("website = ?", "website_key = ?"))
+            update_vals.extend((body.website, website_key(body.website)))
         if body.industry is not None:
             update_parts.append("industry = ?")
             update_vals.append(body.industry)
@@ -143,6 +144,9 @@ async def update_company(
             f"UPDATE companies SET {', '.join(update_parts)} WHERE id = ?",
             update_vals
         )
+        if body.name is not None:
+            con.execute("UPDATE contacts SET company = ?, company_key = ?, updated_at = ? WHERE company_id = ?",
+                        (body.name, company_key(body.name), db.now_iso(), company_id))
         con.commit()
         con.close()
         return {"ok": True}

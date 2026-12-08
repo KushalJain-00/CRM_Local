@@ -804,8 +804,8 @@ def insert_email(con, parsed, file_path, *, source_name=None):
     cur = con.execute("""
         INSERT INTO eml_emails (file_name, file_path, subject, date, sender_name, sender_email,
             receiver_name, receiver_email,
-            to_emails, cc_emails, bcc_emails, body_text, has_signature, processed_at, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            to_emails, cc_emails, bcc_emails, body_text, has_signature, signature_block, processed_at, created_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     """, (
         source_name or os.path.basename(file_path), file_path, getattr(parsed, "subject", None),
         getattr(parsed, "date", None), getattr(parsed, "sender_name", None),
@@ -813,7 +813,8 @@ def insert_email(con, parsed, file_path, *, source_name=None):
         getattr(parsed, "receiver_name", None), getattr(parsed, "receiver_email", None),
         getattr(parsed, "to_emails", None),
         getattr(parsed, "cc_emails", None), getattr(parsed, "bcc_emails", None),
-        getattr(parsed, "body_text", None), int(getattr(parsed, "has_signature", False)),
+        getattr(parsed, "original_body", "") or getattr(parsed, "body_text", None),
+        int(getattr(parsed, "has_signature", False)), getattr(parsed, "signature_block", None),
         now_iso(), now_iso(),
     ))
     return cur.lastrowid

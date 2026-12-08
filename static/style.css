@@ -560,6 +560,9 @@
     padding: 2px 0; border-radius: 4px;
   }
   .btn-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .email-message { white-space: pre-wrap; overflow-wrap: anywhere; }
+  .email-participants { padding-inline-start: var(--s-4); overflow-wrap: anywhere; }
+  .email-participants li + li { margin-top: var(--s-2); }
 
   .is-busy .icon, .icon.is-spinning { animation: spin 0.9s linear infinite; }
   @keyframes spin { to { transform: rotate(360deg); } }

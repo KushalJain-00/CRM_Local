@@ -45,6 +45,9 @@ class ExtractionResult:
     # .eml adapters stash the parsed message here so the pipeline can link the
     # email row and build the LLM prompt without re-parsing the file.
     parsed: object | None = None
+    # The single identified sender and their isolated evidence for optional AI.
+    sender_context: object | None = None
+    sender_contact: NormalizedContact | None = None
     # Table adapters stash the parsed table so the AI gap-fill stage can chunk
     # the same rows without re-reading/re-parsing the file.
     table: dict | None = None
@@ -55,6 +58,7 @@ class ExtractionResult:
 _CONTACT_MAP = (
     ("name", "name"),
     ("email", "email_primary"),
+    ("email_secondary", "email_secondary"),
     ("phone_primary", "phone_primary"),
     ("phone_secondary", "phone_secondary"),
     ("company", "company"),
@@ -63,6 +67,7 @@ _CONTACT_MAP = (
     ("city", "city"),
     ("pincode", "pincode"),
     ("website", "website"),
+    ("whatsapp", "whatsapp"),
 )
 
 _MAGIC = {
@@ -79,12 +84,9 @@ def check_signature(file_path: str, ext: str) -> None:
     if not any(head[:len(m)] == m for m in _MAGIC[ext]):
         raise ValueError(f"file content does not match .{ext} format")
 
-_ORIGIN_KEYS = ("name", "email", "phone_primary", "company",
-                "designation", "address", "city", "pincode", "website")
-
 def origin_map(ai: dict | None, merged: dict) -> dict:
-    return {k: ("ai" if (ai and ai.get(k)) else "local")
-            for k in _ORIGIN_KEYS if merged.get(k)}
+    return {field: ("ai" if (ai and ai.get(key)) else "local")
+            for key, field in _CONTACT_MAP if merged.get(key)}
 
 def eml_to_normalized(merged: dict, ai: dict | None, *, source_file: str,
                       to_emails: str | None = None,
