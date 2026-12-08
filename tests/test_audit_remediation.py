@@ -51,9 +51,13 @@ def test_eml_source_fields_survive_approval_and_excel_export(data_dir):
         workbook = load_workbook(BytesIO(export.content))
         try:
             assert workbook.sheetnames == ["Contacts", "Email sources"]
-            assert list(workbook["Email sources"].values)[1][-4:-1] == (
+            headers, values = list(workbook["Email sources"].values)
+            exported = dict(zip(headers, values))
+            assert [exported[key] for key in ("To", "Cc", "Bcc")] == [
                 "review@example.com", "team@example.com", "archive@example.com",
-            )
+            ]
+            assert exported["Secondary Phones from Source"] == "9000000001, 9000000002"
+            assert "Other Emails from Source" in exported
         finally:
             workbook.close()
 

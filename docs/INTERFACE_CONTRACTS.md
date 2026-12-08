@@ -290,7 +290,7 @@ Selected ~22 specs: every ★-cluster representative plus one per Phase 3–6 ca
 
 Replaces the path-list body at `app.py:136-145` (D-009; also closes SEC-05 path-containment hole — server receives **bytes**, never filesystem paths).
 
-- **Request:** `multipart/form-data`; repeated `files` parts (XLSX, XLS, CSV, PDF, TXT, EML); optional `policy` field overriding the default `review_first` (D-008); max 50 files, 10 MB/file, 100 MB/batch → **413** `PAYLOAD_TOO_LARGE`.
+- **Request:** `multipart/form-data`; repeated `files` parts (XLSX, XLS, CSV, PDF, TXT, EML); optional `policy` field overriding the default `review_first` (D-008); max 50 files, 10 MiB/file (25 MiB for EML including ignored attachments under D-033), 100 MiB/batch → **413** `PAYLOAD_TOO_LARGE`.
 - **Response:** `202`
 
 ```json
@@ -503,8 +503,9 @@ Three state transitions with one shape (spec'd together — identical contract, 
 
 ### 4.20 `GET /api/emails` + `GET /api/emails/{id}` (Phase 5) — two-pane
 
-- **GET list:** keyset; filters `from`, `to`, `date_from`, `date_to`, `has_attachments`; sort `date.desc` default. Items: `{id, thread_id, date, from, to, subject, snippet, contact_ids, has_attachments}` — snippet is plain text, ≤200 chars.
-- **GET detail:** adds `body_html` **sanitized server-side** (SEC-02 precondition for the Emails view — raw `innerHTML` never renders it) and `related_contacts: [{id, name, match: "email_key"}]`. 404.
+- `GET /api/emails` accepts `page`, `size`, `q`, `sort` and `dir`. Search matches the subject, sender and saved recipients. Each row includes its extracted contact count.
+- `GET /api/emails/{id}` returns the saved headers, decoded plain-text body, signature and related contacts with their roles and review status. An unknown ID returns 404.
+- `POST /api/emails/recover-recipients` stages missing To, Cc and Bcc mailboxes from archived headers. It accepts `after_id` and `size` (1–100, default 50) and returns `examined`, `staged`, `after_id` and `has_more`. Review and approval use the usual staging endpoints.
 
 ### 4.21 `GET /api/duplicates` + `POST /api/duplicates/{pair_id}/merge` (Phase 5)
 
@@ -709,7 +710,7 @@ Breaking changes for existing consumers (`static/app.js`, `tests/test_app.py`) �
 | No `GET /api/contacts` at all | ref (parity row 13) | keyset list is net-new, not a port | target is ahead; port nothing |
 | `PUT /api/settings` wholesale replace | `api/settings.py:52` | `POST` partial update + separate providers CRUD | avoids clobbering unrelated keys; chain is its own resource (spec §4.2) |
 
-**Aligned on purpose:** multipart intake transport (reference `api/intake.py:30-37`; D-009 adopts it), per-file caps (50/10MB/100MB), provider allow-list + model regex + ollama-only `base_url` rule (ref `api/settings.py:61-66` → our §4.9 validators), call-log field shape (ref `api/calls.py` 1:1), CSV formula sanitize (ref `api/eml.py:416-421`), history/export session shape (ref `api/history.py:130,139,154,160` → our ledger variant), router-mount pattern with `prefix="/api"` (ref `main.py:142-150` minus `verify_token`).
+**Aligned on purpose:** multipart intake transport (reference `api/intake.py:30-37`; D-009 adopts it), batch limits and the EML attachment allowance (D-033), provider allow-list + model regex + ollama-only `base_url` rule (ref `api/settings.py:61-66` → our §4.9 validators), call-log field shape (ref `api/calls.py` 1:1), CSV formula sanitize (ref `api/eml.py:416-421`), history/export session shape (ref `api/history.py:130,139,154,160` → our ledger variant), router-mount pattern with `prefix="/api"` (ref `main.py:142-150` minus `verify_token`).
 
 ### 6.3 Placement-map deviations (`CRM_FEATURE_PARITY.md` §4)
 

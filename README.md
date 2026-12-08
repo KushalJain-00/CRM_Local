@@ -23,6 +23,12 @@ A Windows desktop app that reads two folders on your machine, extracts business 
 
 Windows SmartScreen may warn about an unsigned installer. Choose **More info → Run anyway**. Installation is per-user and needs no admin rights; uninstalling does not delete your data in `%APPDATA%\CRM_Local\`.
 
+### Importing email contacts
+
+On **Extract**, select or drop the original EML files. Each address in From, To, Cc and Bcc gets a staged contact with its role. An address appearing in multiple roles shares one row for that message. Company names, titles and alternate contact details carry evidence when the message identifies their owner. A Bcc address can be recovered only from a copy that contains it.
+
+Open **Emails** and select a subject to inspect the saved message and its contacts. For mail imported with an older version, choose **Recover recipients** to stage missing addresses from saved headers. Review the results in **Staged review**. Repeating recovery preserves prior edits and dismissals.
+
 ## Settings
 
 ### Providers
