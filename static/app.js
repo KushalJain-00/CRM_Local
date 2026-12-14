@@ -705,16 +705,25 @@ function handleFiles(files) {
     if (rejected) toast(`${rejected} file${rejected > 1 ? 's' : ''} skipped — unsupported type.`, { type: 'error' });
 }
 
+function providerPauseMessage(pause) {
+    const time = new Date(pause.retry_at * 1000).toLocaleString(undefined, {
+        day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+    });
+    const reason = pause.rate_limited ? 'AI provider limit reached.' : 'AI providers are temporarily unavailable.';
+    return `${reason} Try again after ${time} or change providers in Settings.`;
+}
+
 async function loadExtractionMode() {
     const info = document.getElementById('extractModeInfo');
     try {
-        const { mode } = await api('/api/settings/mode');
+        const { mode, pause } = await api('/api/settings/mode');
         const labels = {
             local_only: 'Local only. Files are processed on this computer.',
             ai_enrichment: 'AI enrichment uses your configured providers for sender details.',
             structured_ai: 'Full-message AI sends message text and recipient headers, including Cc and Bcc, to your configured providers.',
         };
         info.textContent = labels[mode] || 'Check your extraction mode in Settings.';
+        if (pause && !fileQueue.some(q => q.status === 'paused')) info.textContent += ' ' + providerPauseMessage(pause);
     } catch {
         info.textContent = 'Could not load the current mode. Check Settings before importing.';
     }
@@ -733,11 +742,21 @@ function syncExtractButtons() {
 
 function renderFileQueue() {
     const retry = document.getElementById('retryFailed');
-    if (retry) retry.hidden = fileQueue.some(q => q.status === 'processing') ||
-        !fileQueue.some(q => q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name)));
+    if (retry) {
+        const paused = fileQueue.some(q => q.status === 'paused');
+        const failed = fileQueue.some(q => q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name)));
+        retry.hidden = fileQueue.some(q => q.status === 'processing') || !(paused || failed);
+        retry.textContent = paused ? 'Resume extraction' : 'Retry failed files';
+    }
     const el = document.getElementById('fileQueue');
     if (!el) return;
-    if (!fileQueue.length) { el.innerHTML = ''; syncExtractButtons(); return; }
+    if (!fileQueue.length) {
+        el.innerHTML = '';
+        document.getElementById('progress').hidden = true;
+        document.getElementById('extractResults').replaceChildren();
+        syncExtractButtons();
+        return;
+    }
     el.innerHTML = fileQueue.map((q, i) => {
         const statusBadge = badgeFor('file', q.status);
         const actions = [];
@@ -782,26 +801,8 @@ function clearQueue() {
     });
 }
 
-async function retryFile(i) {
-    const q = fileQueue[i];
-    if (!q) return;
-    q.status = 'processing'; q.error = ''; q.progress = 0;
-    renderFileQueue();
-    try {
-        const fd = new FormData();
-        fd.append('files', q.file);
-        const resp = await apiFormData('/api/intake', fd);
-        const r = (resp.results && resp.results[0]) || {};
-        q.status = r.status === 'OK' ? 'done' : 'failed';
-        q.error = r.error || (r.warnings || []).join(' · ');
-        q.contactsFound = r.contacts_found != null ? r.contacts_found : null;
-        q.progress = 100;
-    } catch (e) {
-        q.status = 'failed';
-        q.error = e.message;
-    }
-    renderFileQueue();
-    loadOverview();
+function retryFile(i) {
+    return startExtraction('failed', fileQueue[i]);
 }
 
 async function uploadBatches(queue, onBatch) {
@@ -815,6 +816,7 @@ async function uploadBatches(queue, onBatch) {
         let rows;
         try {
             const response = await apiFormData('/api/intake', fd);
+            report.pause = response.pause;
             rows = batch.map((q, i) => response.results?.[i] ||
                 { file: q.file.name, status: 'ERROR', error: 'No result returned for this file' });
             for (const key of Object.keys(report.counts)) report.counts[key] += response.counts?.[key] || 0;
@@ -823,7 +825,7 @@ async function uploadBatches(queue, onBatch) {
             report.counts.error += batch.length;
         }
         report.results.push(...rows);
-        onBatch(report.results.length);
+        onBatch(report.results.length - (report.pause?.waiting || 0));
         batch = [];
         bytes = 0;
     }
@@ -831,16 +833,23 @@ async function uploadBatches(queue, onBatch) {
         const limit = (fileExt(q.file.name) === 'eml' ? 25 : 10) * mib;
         if (q.file.size > limit) {
             await flush();
+            if (report.pause) break;
             report.results.push({ file: q.file.name, status: 'ERROR', error: `File exceeds ${limit / mib} MiB` });
             report.counts.error++;
             onBatch(report.results.length);
             continue;
         }
         if (batch.length === 50 || bytes + q.file.size > 100 * mib) await flush();
+        if (report.pause) break;
         batch.push(q);
         bytes += q.file.size;
     }
     await flush();
+    if (report.pause) {
+        for (const q of queue.slice(report.results.length)) {
+            report.results.push({ file: q.file.name, status: 'PAUSED' });
+        }
+    }
     return report;
 }
 
@@ -855,7 +864,12 @@ async function scanSavedFolders(button) {
         const result = await api('/api/scan', { method: 'POST' });
         if (!result.ok) throw new Error(result.error);
         const stats = result.stats;
-        const status = result.paused ? ' Provider paused. Run the scan again to resume.' : '';
+        let status = '';
+        if (result.paused) {
+            const { pause } = await api('/api/settings/mode');
+            status = ' ' + (pause ? providerPauseMessage(pause) : 'Check the AI providers in Settings.') +
+                ' Run the scan again to resume.';
+        }
         toast(`${fmtInt(stats.files)} files processed, ${fmtInt(stats.errors)} failed.${status}`, {
             type: stats.errors ? 'error' : 'success',
         });
@@ -868,8 +882,11 @@ async function scanSavedFolders(button) {
     }
 }
 
-async function startExtraction(status = 'queued') {
-    const valid = fileQueue.filter(q => q.status === status && ACCEPT_EXTS.includes(fileExt(q.file.name)));
+async function startExtraction(status = 'queued', single = null) {
+    if (fileQueue.some(q => q.status === 'processing')) return;
+    const valid = fileQueue.filter(q => (!single || q === single) &&
+        (q.status === status || (status === 'failed' && q.status === 'paused')) &&
+        ACCEPT_EXTS.includes(fileExt(q.file.name)));
     if (!valid.length) return;
     const btn = document.getElementById('extractBtn');
     const progress = document.getElementById('progress');
@@ -885,7 +902,7 @@ async function startExtraction(status = 'queued') {
     fill.style.width = '0%';
     text.textContent = `0/${valid.length}`;
     if (progressbar) progressbar.setAttribute('aria-valuenow', '0');
-    valid.forEach(q => { q.status = 'processing'; });
+    valid.forEach(q => { q.status = 'processing'; q.error = ''; q.progress = 0; });
     renderFileQueue();
 
     try {
@@ -900,6 +917,10 @@ async function startExtraction(status = 'queued') {
         let okCount = 0, failCount = 0;
         valid.forEach((q, idx) => {
             const r = respResults[idx] || {};
+            if (r.status === 'PAUSED') {
+                q.status = 'paused';
+                return;
+            }
             const ok = isOkStatus(r.status);
             q.status = ok ? 'done' : 'failed';
             q.error = r.error || (ok ? (r.warnings || []).join(' · ') : r.status || 'Extraction failed');
@@ -908,22 +929,23 @@ async function startExtraction(status = 'queued') {
             if (ok) okCount++; else failCount++;
         });
 
-        fill.style.width = '100%';
-        if (progressbar) progressbar.setAttribute('aria-valuenow', '100');
-        text.textContent = `${okCount + failCount}/${valid.length}`;
-
-        results.innerHTML =
-            respResults.map(r => {
+        const waiting = valid.length - okCount - failCount;
+        const notice = resp.pause ? `<div class="result-summary" role="status">
+            <strong>Extraction paused. ${fmtInt(waiting)} file${waiting === 1 ? '' : 's'} waiting.</strong>
+            ${esc(providerPauseMessage(resp.pause))} Keep this tab open and choose Resume extraction when ready.
+            </div>` : '';
+        results.innerHTML = notice +
+            respResults.filter(r => r.status !== 'PAUSED').map(r => {
                 const ok = isOkStatus(r.status);
                 return `<div class="result-item ${ok ? 'success' : 'error'}">
                     <svg class="icon" aria-hidden="true"><use href="#${ok ? 'i-check-circle' : 'i-x-circle'}"/></svg>
                     <span><strong>${esc(r.file || '')}</strong>: ${esc(r.status || '')} (${fmtInt(r.contacts_found || 0)} contacts)${esc([r.error, ...(r.warnings || [])].filter(Boolean).map(message => ' — ' + message).join(''))}</span>
                 </div>`;
             }).join('') +
-            (resp.counts ? `<div class="result-summary">New: ${fmtInt(resp.counts.new)} · Merged: ${fmtInt(resp.counts.merged)} · Skipped: ${fmtInt(resp.counts.skipped)} · Errors: ${fmtInt(resp.counts.error)}</div>` : '') +
-            `<div class="actions"><button type="button" class="btn-link" onclick="showView('staged')">Review staged contacts →</button></div>`;
+            (!resp.pause && resp.counts ? `<div class="result-summary">New: ${fmtInt(resp.counts.new)} · Merged: ${fmtInt(resp.counts.merged)} · Skipped: ${fmtInt(resp.counts.skipped)} · Errors: ${fmtInt(resp.counts.error)}</div>` : '') +
+            (okCount ? `<div class="actions"><button type="button" class="btn-link" onclick="showView('staged')">Review staged contacts →</button></div>` : '');
 
-        toast(`${okCount} file${okCount === 1 ? '' : 's'} extracted${failCount ? `, ${failCount} failed` : ''}`, { type: failCount ? 'error' : 'success' });
+        if (!resp.pause) toast(`${okCount} file${okCount === 1 ? '' : 's'} extracted${failCount ? `, ${failCount} failed` : ''}`, { type: failCount ? 'error' : 'success' });
         renderFileQueue();
         loadOverview();
     } catch (e) {
@@ -1619,6 +1641,7 @@ const BADGES = {
     file: {
         queued: ['badge-neutral', null, 'Queued'],
         processing: ['badge-info', null, 'Processing…'],
+        paused: ['badge-warning', null, 'Waiting'],
         done: ['badge-success', 'i-check', 'Done'],
         failed: ['badge-error', 'i-alert-circle', 'Failed'],
     },

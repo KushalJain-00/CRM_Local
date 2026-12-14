@@ -5,6 +5,7 @@
 import asyncio
 import hashlib
 import json
+import math
 import random
 import re
 import time
@@ -203,14 +204,32 @@ def _breaker_key(entry: dict) -> tuple:
             (entry.get("base_url") or "").rstrip("/"), account)
 
 
-def _long_cooldown(entry, err, rel):
-    if err.code != "HTTP 429" or (err.retry_after or 0) <= rel["backoff_max_s"]:
+def _rate_limit(entry, err, rel, *, exhausted=False):
+    if err.code != "HTTP 429":
+        return False
+    if (err.retry_after or 0) <= rel["backoff_max_s"] and not exhausted:
         return False
     _BREAKER_STATE[_breaker_key(entry)] = {
         "failures": int(rel.get("fail_threshold", _BREAKER_THRESHOLD)),
-        "open_until": time.time() + err.retry_after,
+        "open_until": time.time() + (err.retry_after or rel.get("cooldown_s", BREAKER_COOLDOWN_S)),
+        "rate_limited": True,
     }
     return True
+
+
+def provider_pause(chain, reliability=None):
+    """Public, non-secret resume time only when every enabled provider is blocked."""
+    rel = {**default_reliability(), **(reliability or {})}
+    states = []
+    for entry in chain or []:
+        if not entry.get("enabled", True):
+            continue
+        if not breaker_blocked(entry, rel):
+            return None
+        states.append(_BREAKER_STATE[_breaker_key(entry)])
+    if states:
+        return {"retry_at": math.ceil(min(st["open_until"] for st in states)),
+                "rate_limited": any(st.get("rate_limited") for st in states)}
 
 
 def breaker_blocked(entry: dict, rel: dict) -> bool:
@@ -225,6 +244,10 @@ def _breaker_record(entry: dict, rel: dict, failed: bool) -> None:
     st = _BREAKER_STATE.setdefault(key, {"failures": 0, "open_until": 0.0})
     if failed:
         st["failures"] += 1
+        if st.get("rate_limited"):
+            if st["open_until"] > time.time():
+                return
+            st.pop("rate_limited")
         if st["failures"] >= int(rel.get("fail_threshold", _BREAKER_THRESHOLD)):
             st["open_until"] = max(st["open_until"], time.time() + float(rel.get("cooldown_s", BREAKER_COOLDOWN_S)))
     else:
@@ -275,8 +298,9 @@ async def _run_entry(entry: dict, system: str, prompt: str, rel: dict,
                                      timeout=float(rel.get("timeout_s", TIMEOUT)))
         except ProviderError as err:
             err.message = _redact(err.message, entry)
-            if _long_cooldown(entry, err, rel):
-                return None, f"{label}: rate limited (retry in {int(err.retry_after)}s)"
+            if _rate_limit(entry, err, rel, exhausted=attempt == attempts - 1):
+                remaining = _BREAKER_STATE[_breaker_key(entry)]["open_until"] - time.time()
+                return None, f"{label}: rate limited (retry in {max(0, math.ceil(remaining))}s)"
             if err.category == "permanent":
                 return None, f"{label}: {err.message}"  # never retried (Part 6 @B)
             if attempt < attempts - 1:
@@ -298,7 +322,7 @@ async def _run_entry(entry: dict, system: str, prompt: str, rel: dict,
                                           timeout=float(rel.get("timeout_s", TIMEOUT)))
             except ProviderError as err:
                 err.message = _redact(err.message, entry)
-                if _long_cooldown(entry, err, rel) or err.code == "HTTP 429":
+                if _rate_limit(entry, err, rel, exhausted=True):
                     return None, f"{label}: rate limited during repair"
                 if err.category == "permanent":
                     break

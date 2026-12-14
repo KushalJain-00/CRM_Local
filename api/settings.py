@@ -219,7 +219,12 @@ async def disable_provider(provider_id: str):
 async def get_mode():
     import config
     cfg = config.load()
-    return {"mode": cfg.get("mode", "local_only"), "import_policy": cfg.get("import_policy", "review_first")}
+    mode = {"mode": cfg.get("mode", "local_only"), "import_policy": cfg.get("import_policy", "review_first")}
+    if mode["mode"] == "structured_ai":
+        pause = llm.provider_pause(cfg["chain"], cfg.get("reliability"))
+        if pause:
+            mode["pause"] = pause
+    return mode
 
 @router.put("/settings/mode")
 async def set_mode(body: ModeIn):

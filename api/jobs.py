@@ -22,10 +22,12 @@ def start(kind: str, total: int) -> dict:
 def finish(job: dict, *, succeeded: bool) -> None:
     if job["state"] == "cancelling":
         job["state"] = "cancelled"
+    elif job.get("pause"):
+        job["state"] = "paused"
     else:
         job["state"] = "done" if succeeded else "failed"
     terminal = [key for key, value in _jobs.items()
-                if value["state"] in ("done", "failed", "cancelled")]
+                if value["state"] in ("done", "failed", "cancelled", "paused")]
     for key in terminal[:-100]:
         del _jobs[key]
 

@@ -156,3 +156,53 @@ def test_nvidia_structured_mode_turns_off_reasoning_only_for_extraction():
     assert "reasoning" not in standard
     assert structured["reasoning"] == {"effort": "none"}
     assert structured["max_tokens"] >= 8192
+
+
+def test_quota_pauses_upload_without_six_failed_files(data_dir, monkeypatch):
+    from fastapi.testclient import TestClient
+    from app import app
+    import config
+    import time
+
+    config.save({"mode": "structured_ai", "chain": [
+        {"provider": "openrouter", "model": "one"},
+        {"provider": "openrouter", "model": "two"},
+    ]})
+    calls = []
+    limited = True
+
+    async def provider(entry, system, prompt, timeout):
+        calls.append(entry["model"])
+        if limited:
+            wait = 7200 if entry["model"] == "one" else 3600
+            raise llm.ProviderError("transient", "HTTP 429", "rate limited", retry_after=wait)
+        return '{"rows":[{"email_primary":"a@elm.example"}]}'
+
+    monkeypatch.setattr(llm, "_BREAKER_STATE", {})
+    monkeypatch.setattr(llm, "_one_attempt", provider)
+    files = [("files", (f"{i}.eml", b"From: a@elm.example\n\nHello")) for i in range(6)]
+    with TestClient(app) as client:
+        now = time.time()
+        response = client.post("/api/intake", files=files).json()
+        assert response["state"] == "paused" and response["counts"]["error"] == 0
+        assert response["pause"]["waiting"] == 6
+        assert 3599 <= response["pause"]["retry_at"] - now <= 3603
+        assert response["pause"]["rate_limited"]
+        assert [row["status"] for row in response["results"]] == ["PAUSED"] * 6
+        job = client.get(f'/api/jobs/{response["job_id"]}').json()
+        assert job["completed"] == job["errors"] == 0
+        assert job["state"] == "paused"
+        assert client.get("/api/settings/mode").json()["pause"]["retry_at"] == response["pause"]["retry_at"]
+        assert client.post("/api/intake", files=files).json()["state"] == "paused"
+        assert calls == ["one", "two"]
+        with closing(db.connect()) as con:
+            assert con.execute("SELECT count(*) FROM processed_files").fetchone()[0] == 1
+            assert con.execute("SELECT count(*) FROM eml_emails").fetchone()[0] == 0
+            assert con.execute("SELECT count(*) FROM staged_contacts").fetchone()[0] == 0
+            assert con.execute("SELECT sum(files_processed) FROM extraction_runs").fetchone()[0] == 0
+        limited = False
+        llm.breaker_reset()
+        assert "pause" not in client.get("/api/settings/mode").json()
+        resumed = client.post("/api/intake", files=files).json()
+        assert resumed["state"] == "done" and resumed["counts"]["new"] == 6
+        assert client.get("/api/staged-contacts").json()["total"] == 6
