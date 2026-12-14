@@ -9,6 +9,7 @@ from contextlib import closing
 import db
 from services.approval import approve_ids
 from services.keys import record_keys
+from services.staging import company_only, email_roles
 
 logger = logging.getLogger(__name__)
 
@@ -106,12 +107,15 @@ async def list_staged_contacts(
         offset = (page - 1) * size
         list_sql = f"""
             SELECT * FROM staged_contacts WHERE {where}
-            ORDER BY created_at DESC LIMIT ? OFFSET ?
+            ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?
         """
         list_params = params + [size, offset]
         rows = con.execute(list_sql, list_params).fetchall()
 
         contacts = [dict(r) for r in rows]
+        for contact in contacts:
+            contact["email_roles"] = email_roles(contact["field_evidence"]) if contact["source_type"] == "eml" else []
+            contact["company_only"] = company_only(contact)
         return {
             "rows": contacts,
             "total": total,

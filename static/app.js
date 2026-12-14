@@ -339,7 +339,7 @@ const VIEW_ICONS = {
 // One dispatch table for view → loader: swapView and refreshData share it.
 const VIEW_LOADERS = {
     overview: loadOverview,
-    extract: null,          // renderFileQueue is view content, not a fetch
+    extract: loadExtractionMode,
     staged: loadStagedContacts,
     contacts: loadContacts,
     emails: loadEmails,
@@ -361,7 +361,7 @@ function swapView(id) {
     S.currentView = id;
     closeMobileSidebar();   // navigating always closes the off-canvas drawer
     if (id === 'extract') renderFileQueue();
-    else if (VIEW_LOADERS[id]) VIEW_LOADERS[id]();
+    if (VIEW_LOADERS[id]) VIEW_LOADERS[id]();
     const want = '#/' + id;
     if (location.hash !== want) location.hash = want;
 }
@@ -705,6 +705,30 @@ function handleFiles(files) {
     if (rejected) toast(`${rejected} file${rejected > 1 ? 's' : ''} skipped — unsupported type.`, { type: 'error' });
 }
 
+function providerPauseMessage(pause) {
+    const time = new Date(pause.retry_at * 1000).toLocaleString(undefined, {
+        day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', second: '2-digit', timeZoneName: 'short',
+    });
+    const reason = pause.rate_limited ? 'AI provider limit reached.' : 'AI providers are temporarily unavailable.';
+    return `${reason} Try again after ${time} or change providers in Settings.`;
+}
+
+async function loadExtractionMode() {
+    const info = document.getElementById('extractModeInfo');
+    try {
+        const { mode, pause } = await api('/api/settings/mode');
+        const labels = {
+            local_only: 'Local only. Files are processed on this computer.',
+            ai_enrichment: 'AI enrichment uses your configured providers for sender details.',
+            structured_ai: 'Full-message AI sends message text and recipient headers, including Cc and Bcc, to your configured providers.',
+        };
+        info.textContent = labels[mode] || 'Check your extraction mode in Settings.';
+        if (pause && !fileQueue.some(q => q.status === 'paused')) info.textContent += ' ' + providerPauseMessage(pause);
+    } catch {
+        info.textContent = 'Could not load the current mode. Check Settings before importing.';
+    }
+}
+
 function syncExtractButtons() {
     const btn = document.getElementById('extractBtn');
     if (btn) btn.disabled = !fileQueue.some(q => q.status === 'queued');
@@ -717,9 +741,22 @@ function syncExtractButtons() {
 }
 
 function renderFileQueue() {
+    const retry = document.getElementById('retryFailed');
+    if (retry) {
+        const paused = fileQueue.some(q => q.status === 'paused');
+        const failed = fileQueue.some(q => q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name)));
+        retry.hidden = fileQueue.some(q => q.status === 'processing') || !(paused || failed);
+        retry.textContent = paused ? 'Resume extraction' : 'Retry failed files';
+    }
     const el = document.getElementById('fileQueue');
     if (!el) return;
-    if (!fileQueue.length) { el.innerHTML = ''; syncExtractButtons(); return; }
+    if (!fileQueue.length) {
+        el.innerHTML = '';
+        document.getElementById('progress').hidden = true;
+        document.getElementById('extractResults').replaceChildren();
+        syncExtractButtons();
+        return;
+    }
     el.innerHTML = fileQueue.map((q, i) => {
         const statusBadge = badgeFor('file', q.status);
         const actions = [];
@@ -764,35 +801,97 @@ function clearQueue() {
     });
 }
 
-async function retryFile(i) {
-    const q = fileQueue[i];
-    if (!q) return;
-    q.status = 'processing'; q.error = ''; q.progress = 0;
-    renderFileQueue();
-    try {
-        const fd = new FormData();
-        fd.append('files', q.file);
-        const resp = await apiFormData('/api/intake', fd);
-        const r = (resp.results && resp.results[0]) || {};
-        q.status = r.status === 'OK' ? 'done' : 'failed';
-        q.error = r.error || (r.warnings || []).join(' · ');
-        q.contactsFound = r.contacts_found != null ? r.contacts_found : null;
-        q.progress = 100;
-    } catch (e) {
-        q.status = 'failed';
-        q.error = e.message;
-    }
-    renderFileQueue();
-    loadOverview();
+function retryFile(i) {
+    return startExtraction('failed', fileQueue[i]);
 }
 
-async function startExtraction() {
-    const valid = fileQueue.filter(q => q.status === 'queued');
+async function uploadBatches(queue, onBatch) {
+    const mib = 1024 * 1024;
+    const report = { results: [], counts: { new: 0, merged: 0, skipped: 0, error: 0 } };
+    let batch = [], bytes = 0;
+    async function flush() {
+        if (!batch.length) return;
+        const fd = new FormData();
+        batch.forEach(q => fd.append('files', q.file));
+        let rows;
+        try {
+            const response = await apiFormData('/api/intake', fd);
+            report.pause = response.pause;
+            rows = batch.map((q, i) => response.results?.[i] ||
+                { file: q.file.name, status: 'ERROR', error: 'No result returned for this file' });
+            for (const key of Object.keys(report.counts)) report.counts[key] += response.counts?.[key] || 0;
+        } catch (error) {
+            rows = batch.map(q => ({ file: q.file.name, status: 'ERROR', error: error.message }));
+            report.counts.error += batch.length;
+        }
+        report.results.push(...rows);
+        onBatch(report.results.length - (report.pause?.waiting || 0));
+        batch = [];
+        bytes = 0;
+    }
+    for (const q of queue) {
+        const limit = (fileExt(q.file.name) === 'eml' ? 25 : 10) * mib;
+        if (q.file.size > limit) {
+            await flush();
+            if (report.pause) break;
+            report.results.push({ file: q.file.name, status: 'ERROR', error: `File exceeds ${limit / mib} MiB` });
+            report.counts.error++;
+            onBatch(report.results.length);
+            continue;
+        }
+        if (batch.length === 50 || bytes + q.file.size > 100 * mib) await flush();
+        if (report.pause) break;
+        batch.push(q);
+        bytes += q.file.size;
+    }
+    await flush();
+    if (report.pause) {
+        for (const q of queue.slice(report.results.length)) {
+            report.results.push({ file: q.file.name, status: 'PAUSED' });
+        }
+    }
+    return report;
+}
+
+function retryFailedFiles() {
+    return startExtraction('failed');
+}
+
+async function scanSavedFolders(button) {
+    button.disabled = true;
+    button.textContent = 'Scanning folders…';
+    try {
+        const result = await api('/api/scan', { method: 'POST' });
+        if (!result.ok) throw new Error(result.error);
+        const stats = result.stats;
+        let status = '';
+        if (result.paused) {
+            const { pause } = await api('/api/settings/mode');
+            status = ' ' + (pause ? providerPauseMessage(pause) : 'Check the AI providers in Settings.') +
+                ' Run the scan again to resume.';
+        }
+        toast(`${fmtInt(stats.files)} files processed, ${fmtInt(stats.errors)} failed.${status}`, {
+            type: stats.errors ? 'error' : 'success',
+        });
+        loadOverview();
+    } catch (error) {
+        toast(error.message, { type: 'error' });
+    } finally {
+        button.textContent = 'Scan saved folders';
+        button.disabled = false;
+    }
+}
+
+async function startExtraction(status = 'queued', single = null) {
+    if (fileQueue.some(q => q.status === 'processing')) return;
+    const valid = fileQueue.filter(q => (!single || q === single) &&
+        (q.status === status || (status === 'failed' && q.status === 'paused')) &&
+        ACCEPT_EXTS.includes(fileExt(q.file.name)));
     if (!valid.length) return;
     const btn = document.getElementById('extractBtn');
     const progress = document.getElementById('progress');
     const fill = document.getElementById('progressFill');
-    const progressbar = document.getElementById('progress');
+    const progressbar = progress.querySelector('[role="progressbar"]');
     const text = document.getElementById('progressText');
     const results = document.getElementById('extractResults');
     const dz = document.getElementById('dropZone');
@@ -803,18 +902,25 @@ async function startExtraction() {
     fill.style.width = '0%';
     text.textContent = `0/${valid.length}`;
     if (progressbar) progressbar.setAttribute('aria-valuenow', '0');
-    valid.forEach(q => { q.status = 'processing'; });
+    valid.forEach(q => { q.status = 'processing'; q.error = ''; q.progress = 0; });
     renderFileQueue();
 
     try {
-        const fd = new FormData();
-        valid.forEach(q => fd.append('files', q.file));
-        const resp = await apiFormData('/api/intake', fd);
+        const resp = await uploadBatches(valid, done => {
+            const percent = Math.round(done / valid.length * 100);
+            fill.style.width = percent + '%';
+            progressbar.setAttribute('aria-valuenow', String(percent));
+            text.textContent = `${done}/${valid.length}`;
+        });
 
         const respResults = (resp && resp.results) || [];
         let okCount = 0, failCount = 0;
         valid.forEach((q, idx) => {
             const r = respResults[idx] || {};
+            if (r.status === 'PAUSED') {
+                q.status = 'paused';
+                return;
+            }
             const ok = isOkStatus(r.status);
             q.status = ok ? 'done' : 'failed';
             q.error = r.error || (ok ? (r.warnings || []).join(' · ') : r.status || 'Extraction failed');
@@ -823,22 +929,23 @@ async function startExtraction() {
             if (ok) okCount++; else failCount++;
         });
 
-        fill.style.width = '100%';
-        if (progressbar) progressbar.setAttribute('aria-valuenow', '100');
-        text.textContent = `${okCount + failCount}/${valid.length}`;
-
-        results.innerHTML =
-            respResults.map(r => {
+        const waiting = valid.length - okCount - failCount;
+        const notice = resp.pause ? `<div class="result-summary" role="status">
+            <strong>Extraction paused. ${fmtInt(waiting)} file${waiting === 1 ? '' : 's'} waiting.</strong>
+            ${esc(providerPauseMessage(resp.pause))} Keep this tab open and choose Resume extraction when ready.
+            </div>` : '';
+        results.innerHTML = notice +
+            respResults.filter(r => r.status !== 'PAUSED').map(r => {
                 const ok = isOkStatus(r.status);
                 return `<div class="result-item ${ok ? 'success' : 'error'}">
                     <svg class="icon" aria-hidden="true"><use href="#${ok ? 'i-check-circle' : 'i-x-circle'}"/></svg>
                     <span><strong>${esc(r.file || '')}</strong>: ${esc(r.status || '')} (${fmtInt(r.contacts_found || 0)} contacts)${esc([r.error, ...(r.warnings || [])].filter(Boolean).map(message => ' — ' + message).join(''))}</span>
                 </div>`;
             }).join('') +
-            (resp.counts ? `<div class="result-summary">New: ${fmtInt(resp.counts.new)} · Merged: ${fmtInt(resp.counts.merged)} · Skipped: ${fmtInt(resp.counts.skipped)} · Errors: ${fmtInt(resp.counts.error)}</div>` : '') +
-            `<div class="actions"><button type="button" class="btn-link" onclick="showView('staged')">Review staged contacts →</button></div>`;
+            (!resp.pause && resp.counts ? `<div class="result-summary">New: ${fmtInt(resp.counts.new)} · Merged: ${fmtInt(resp.counts.merged)} · Skipped: ${fmtInt(resp.counts.skipped)} · Errors: ${fmtInt(resp.counts.error)}</div>` : '') +
+            (okCount ? `<div class="actions"><button type="button" class="btn-link" onclick="showView('staged')">Review staged contacts →</button></div>` : '');
 
-        toast(`${okCount} file${okCount === 1 ? '' : 's'} extracted${failCount ? `, ${failCount} failed` : ''}`, { type: failCount ? 'error' : 'success' });
+        if (!resp.pause) toast(`${okCount} file${okCount === 1 ? '' : 's'} extracted${failCount ? `, ${failCount} failed` : ''}`, { type: failCount ? 'error' : 'success' });
         renderFileQueue();
         loadOverview();
     } catch (e) {
@@ -1152,7 +1259,8 @@ function closeDrawer() {
 }
 
 const ADDITIONAL_CONTACT_FIELDS = [
-    ['phone_secondary', 'Secondary phone'], ['designation', 'Designation'],
+    ['email_secondary', 'Secondary email'], ['phone_secondary', 'Secondary phone'],
+    ['whatsapp', 'WhatsApp'], ['designation', 'Designation'],
     ['address', 'Address'], ['city', 'City'], ['pincode', 'Pincode'], ['website', 'Website'],
 ];
 
@@ -1167,8 +1275,10 @@ function emailSourcesHTML(sources) {
         ['staged_contact_id', 'Staged contact ID'], ['source_email_id', 'Source email ID'],
         ['source_file', 'Source file'], ['dedup_status', 'Dedup status'],
         ['pushed_to_crm', 'Pushed to CRM'], ['created_at', 'Created'],
+        ['email_role', 'Role in email'],
         ['to_emails', 'To'], ['cc_emails', 'Cc'], ['bcc_emails', 'Bcc'],
         ['source_secondary_phones', 'Secondary phones from source'],
+        ['source_secondary_emails', 'Other emails from source'],
     ];
     return `<div class="dsec"><h3>Email sources</h3>${sources.map((source, index) =>
         `<details${index === 0 ? ' open' : ''}><summary>${esc(source.source_file || 'Email source')}</summary>
@@ -1200,6 +1310,28 @@ function provenanceHTML(obj) {
     return `<div class="dsec"><h3>Provenance</h3><dl class="dgrid">
         ${fields.map(([k, v]) => `<dt>${esc(k)}</dt><dd class="mono">${esc(typeof v === 'number' ? fmtInt(v) : v)}</dd>`).join('')}
     </dl></div>`;
+}
+
+function emlEvidenceHTML(c) {
+    if (c.source_type !== 'eml') return '';
+    let proof;
+    try { proof = JSON.parse(c.field_evidence || '{}'); } catch { return ''; }
+    const labels = [['name', 'Name'], ['email_primary', 'Email'], ['phone_primary', 'Phone'],
+        ['company', 'Company'], ...ADDITIONAL_CONTACT_FIELDS];
+    const rows = labels.filter(([key]) => proof?.[key]?.excerpt).map(([key, label]) => {
+        const origin = proof.field_origin?.[key] || proof.field_origin?.source;
+        const method = origin === 'ai' ? 'AI · ' : origin === 'local' ? 'Local · ' : '';
+        return `<dt>${esc(label)}</dt><dd>${esc(proof[key].excerpt)} <small>(${method}${esc(proof[key].location)})</small></dd>`;
+    });
+    if (proof?.extraction_mode === 'structured_ai') {
+        rows.unshift('<dt>Extraction</dt><dd>Full-message AI with local mailbox checks</dd>');
+    }
+    const roles = [...new Set((proof?.mailboxes || []).map(box => box.role))];
+    if (roles.length) rows.unshift(`<dt>Role in email</dt><dd>${esc(roles.join(', '))}</dd>`);
+    if (Array.isArray(proof?.additional_emails) && proof.additional_emails.length) {
+        rows.push(`<dt>Other emails from source</dt><dd>${esc(proof.additional_emails.join(', '))}</dd>`);
+    }
+    return rows.length ? `<div class="dsec"><h3>Source evidence</h3><dl class="dgrid">${rows.join('')}</dl></div>` : '';
 }
 
 function contactCompleteness(c) {
@@ -1323,9 +1455,10 @@ function renderEmailsTable() {
     if (!tbody) return;
     const rows = S.emails;
     if (!rows.length) {
+        const q = $('#emailSearch')?.value.trim();
         tbody.innerHTML = `<tr><td colspan="4">${emptyStateHTML({
             icon: 'i-mail',
-            title: $('#emailSearch')?.value ? 'No emails match' : 'No emails yet',
+            title: q ? 'No emails match' : 'No emails yet',
             hint: q ? 'Try a different search term.' : 'Emails appear here after you extract .eml files or mailboxes.',
             ctaLabel: q ? null : 'Go to Extract',
             ctaFn: "showView('extract')",
@@ -1333,11 +1466,54 @@ function renderEmailsTable() {
         return;
     }
     tbody.innerHTML = rows.map(e => `<tr>
-        <td class="c-subject"><span class="cell" title="${esc(e.subject || '')}">${esc(e.subject || '(no subject)')}</span></td>
-        <td class="c-sender"><span class="cell" title="${esc(e.sender_name || '')}">${esc(e.sender_name || '—')}</span></td>
+        <td class="c-subject"><button type="button" class="btn-link cell" onclick="viewEmail(${Number(e.id)})">${esc(e.subject || '(no subject)')}</button></td>
+        <td class="c-sender"><span class="cell" title="${esc(e.sender_email || '')}">${esc(e.sender_name || e.sender_email || '—')}</span></td>
         <td class="c-date"><span class="cell mono" title="${esc(e.date || '')}">${esc(fmtDateTime(e.date))}</span></td>
         <td class="c-count td-num">${fmtInt(e.contact_count || 0)}</td>
     </tr>`).join('');
+}
+
+async function viewEmail(id) {
+    try {
+        const email = await api('/api/emails/' + id);
+        const envelope = [['sender_email', 'From'], ['to_emails', 'To'], ['cc_emails', 'Cc'],
+            ['bcc_emails', 'Bcc'], ['date', 'Date']].filter(([key]) => email[key]);
+        const contacts = email.related_contacts.map(c =>
+            `<li><strong>${esc(c.name || c.email || 'Contact')}</strong>
+             ${esc([c.name && c.email, c.company, c.roles.join(', ')].filter(Boolean).join(' · '))}</li>`);
+        const html = `<div class="dsec"><dl class="dgrid">${contactDetailsHTML(envelope, email)}</dl></div>
+            <div class="dsec"><h3>Related contacts (${contacts.length})</h3>
+            ${contacts.length ? '<ul class="email-participants">' + contacts.join('') + '</ul>' : 'No staged contacts'}</div>
+            <div class="dsec"><h3>Message</h3><p class="email-message">${esc(email.body_text || 'No message text')}</p></div>`;
+        openDrawer(html, { title: email.subject || '(no subject)', sub: email.file_name });
+    } catch (error) {
+        toast('Could not open email: ' + error.message, { type: 'error' });
+    }
+}
+
+async function recoverRecipients() {
+    const button = document.getElementById('recoverRecipients');
+    if (button.disabled) return;
+    button.disabled = true;
+    let afterId = 0, added = 0;
+    try {
+        let batch;
+        do {
+            button.textContent = 'Recovering…';
+            batch = await api('/api/emails/recover-recipients?after_id=' + afterId, { method: 'POST' });
+            added += batch.staged;
+            afterId = batch.after_id;
+        } while (batch.has_more);
+        toast(added ? `${fmtInt(added)} missing recipient${added === 1 ? '' : 's'} added to Staged review`
+            : 'All saved recipients are already accounted for', { type: 'success' });
+        loadEmails();
+        loadOverview();
+    } catch (error) {
+        toast('Recovery interrupted. Run it again to continue. ' + error.message, { type: 'error' });
+    } finally {
+        button.disabled = false;
+        button.textContent = 'Recover recipients';
+    }
 }
 
 const debouncedEmailSearch = debounce(loadEmails, 200);
@@ -1358,6 +1534,8 @@ function exportEmails() {
     exportRowsCSV(rows, 'emails.csv', 'emails', [
         ['Subject', e => e.subject || ''],
         ['Sender', e => e.sender_name || ''],
+        ['Sender address', e => e.sender_email || ''],
+        ['To', e => e.to_emails || ''], ['Cc', e => e.cc_emails || ''], ['Bcc', e => e.bcc_emails || ''],
         ['Date', e => e.date || ''],
         ['Contacts', e => e.contact_count || 0],
     ]);
@@ -1463,6 +1641,7 @@ const BADGES = {
     file: {
         queued: ['badge-neutral', null, 'Queued'],
         processing: ['badge-info', null, 'Processing…'],
+        paused: ['badge-warning', null, 'Waiting'],
         done: ['badge-success', 'i-check', 'Done'],
         failed: ['badge-error', 'i-alert-circle', 'Failed'],
     },
@@ -1512,7 +1691,7 @@ function renderStagedContactsTable(staged, total, page, pageSize, onPageChange, 
     const rows = visibleStagedRows();
     if (!rows.length) {
         const filtered = staged && staged.length;
-        tbody.innerHTML = `<tr><td colspan="10">${emptyStateHTML({
+        tbody.innerHTML = `<tr><td colspan="11">${emptyStateHTML({
             icon: 'i-inbox',
             title: filtered ? 'Nothing matches these filters' : 'No staged contacts awaiting review',
             hint: filtered ? 'Adjust the search or status filter.' : 'Newly extracted contacts land here for a quick decision.',
@@ -1530,11 +1709,13 @@ function renderStagedContactsTable(staged, total, page, pageSize, onPageChange, 
         const dedupStatus = sc.dedup_status || 'NOT_CHECKED';
         const importStatus = sc.import_status || 'NOT_IMPORTED';
         const b = stagedBadge(reviewStatus, dedupStatus, importStatus);
-        const name = sc.name || '(no name)';
+        const name = sc.company_only ? 'Company only' : sc.name || '(no name)';
+        if (sc.company_only && reviewStatus === 'APPROVED') b.importBadge = 'Company saved';
         return `<tr data-id="${sc.id}" data-idx="${idx}" class="${idx === stagedCursor ? 'is-kbd-target' : ''}">
             <td class="c-check"><input type="checkbox" class="row-check" data-id="${sc.id}" aria-label="Select ${esc(name)}"></td>
             <td class="c-name"><span class="name-cell"><span class="avatar" aria-hidden="true">${esc(initials(name))}</span><span class="cell" title="${esc(name)}">${esc(name)}</span></span></td>
             <td class="c-email"><span class="cell mono" title="${esc(sc.email || '')}">${esc(sc.email || '—')}</span></td>
+            <td>${esc((sc.email_roles || []).join(', ') || '—')}</td>
             <td class="c-phone"><span class="cell mono" title="${esc(sc.phone_primary || '')}">${esc(sc.phone_primary || '—')}</span></td>
             <td class="c-company"><span class="cell" title="${esc(sc.company || '')}">${esc(sc.company || '—')}</span></td>
             <td class="c-review">${b.reviewBadge}</td>
@@ -1620,6 +1801,7 @@ function viewStagedDetail(stagedId) {
     if (!c) return;
     const name = c.name || '(no name)';
     const b = stagedBadge(c.review_status || 'NEW', c.dedup_status || 'NOT_CHECKED', c.import_status || 'NOT_IMPORTED');
+    if (c.company_only && c.review_status === 'APPROVED') b.importBadge = 'Company saved';
     const html = `
         <div class="dsec">
             ${profileHeaderHTML(c)}
@@ -1631,7 +1813,9 @@ function viewStagedDetail(stagedId) {
             <dt>Phone</dt><dd class="mono">${esc(c.phone_primary || '—')}</dd>
             <dt>Company</dt><dd>${esc(c.company || '—')}</dd>
             <dt>Confidence</dt><dd class="mono">${c.confidence !== undefined && c.confidence !== null && c.confidence !== '' ? esc(c.confidence) : '—'}</dd>
+            ${contactDetailsHTML(ADDITIONAL_CONTACT_FIELDS.filter(([key]) => c[key]), c)}
         </dl></div>
+        ${emlEvidenceHTML(c)}
         ${provenanceHTML(c)}
         <div class="drawer-actions">
             <button type="button" class="btn btn-secondary btn-sm" onclick="closeDrawer(); editStagedContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg>Edit</button>
@@ -1771,7 +1955,8 @@ function renderHistoryTable() {
             ? '<span class="badge badge-success"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>OK</span>'
             : `<span class="badge badge-error"><svg class="icon" aria-hidden="true"><use href="#i-x-circle"/></svg>${esc(r.status || 'unknown')}</span>`;
         return `<tr>
-            <td class="c-file"><span class="cell mono" title="${esc(r.file || '')}">${esc(r.file || 'unknown')}</span></td>
+            <td class="c-file"><span class="cell mono" title="${esc(r.file || '')}">${esc(r.file || 'unknown')}</span>
+                ${!ok && r.detail ? `<small>${esc(r.detail)}</small>` : ''}</td>
             <td class="c-status">${badge}</td>
             <td class="c-count td-num">${fmtInt(r.contacts_found || 0)}</td>
             <td class="c-date"><span class="cell mono" title="${esc(r.processed_at || '')}">${esc(fmtDateTime(r.processed_at))}</span></td>

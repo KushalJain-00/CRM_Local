@@ -1,6 +1,6 @@
-# Extraction quality — release 1.0.0 (2026-11-13)
+# Extraction quality — 2026-12-08
 
-Synthetic, PII-free benchmark corpus in `tests/corpus/` (10 files, 17
+Synthetic, PII-free benchmark corpus in `tests/corpus/` (10 files, 21
 contacts), measured with `tests/test_extraction_quality.py` on the
 **deterministic Layer-1 path** (no AI configured). Run:
 `venv/bin/python -m pytest tests/test_extraction_quality.py -s`
@@ -9,14 +9,14 @@ contacts), measured with `tests/test_extraction_quality.py` on the
 
 | Field | Precision | Recall | tp/fp/fn |
 |---|---|---|---|
-| name | 1.00 | 1.00 | 17/0/0 |
-| email_primary | 1.00 | 1.00 | 16/0/0 |
+| name | 1.00 | 1.00 | 18/0/0 |
+| email_primary | 1.00 | 1.00 | 20/0/0 |
 | phone_primary | 1.00 | 1.00 | 17/0/0 |
-| company | 1.00 | 1.00 | 9/0/0 |
+| company | 1.00 | 1.00 | 10/0/0 |
 | city | 1.00 | 1.00 | 5/0/0 |
 | pincode | 1.00 | 1.00 | 5/0/0 |
 
-Contacts: expected 17, extracted 17, matched 17. Fabricated values: **none**
+Contacts: expected 21, extracted 21, matched 21. Fabricated values: **none**
 (every extracted email/phone verified to appear in the source text).
 Safety invariants asserted on every run: zero invented emails, zero invented
 phones, zero cross-record email↔phone pairings.
@@ -35,7 +35,7 @@ phones, zero cross-record email↔phone pairings.
 - Known limits: scanned PDFs without a text layer yield zero text (input is
   rejected with an actionable error, not silently accepted); EML contacts
   mentioned only in quoted history are deliberately not extracted (by the
-  master-prompt rule and by the deterministic fallback's From-header focus).
+  master-prompt rule and by the local separation of current and quoted text).
 
 ## Also fixed while building the corpus
 
@@ -49,3 +49,7 @@ phones, zero cross-record email↔phone pairings.
 `tests/corpus/ground_truth.json` is the reference. Files were generated
 synthetically; committed binaries (.xls/.xlsx/.pdf) are safe. Do not add real
 client data to the corpus.
+
+## Checking an existing EML folder
+
+Run `venv/bin/python tools/check_eml_corpus.py "/path/to/eml/folder"`. It compares the upload and folder-scan results to the source headers, approves the staged rows in a temporary database and checks contact links. It prints aggregate counts and uses local extraction throughout.

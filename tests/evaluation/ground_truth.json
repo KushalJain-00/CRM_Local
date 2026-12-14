@@ -61,43 +61,42 @@
   },
   "eml": {
     "no_signature.eml": {
-      "expected": [{"name": "Priya Nair", "email_primary": "priya@kexample.com"}],
+      "expected": [{"name": "Priya Nair", "email_primary": "priya@kexample.com"}, {"email_primary": "desk@kexample.com", "name": null}],
       "expected_null": ["company", "designation"],
-      "excluded": ["Desk"]
+      "excluded": []
     },
     "replyto_differs.eml": {
-      "expected": [{"email_primary": "billing@iota.com"}],
+      "expected": [{"email_primary": "billing@iota.com"}, {"email_primary": "client@kexample.com", "name": "Client"}],
       "expected_null": ["designation", "pincode"],
       "excluded": ["invoices@iota.com"]
     },
     "automated.eml": {
-      "expected": [{"email_primary": "noreply@iota-systems.com"}],
+      "expected": [{"email_primary": "noreply@iota-systems.com"}, {"email_primary": "client@kexample.com", "name": "Client"}],
       "expected_null": ["designation"],
       "excluded": ["5521"]
     },
     "shared_inbox.eml": {
-      "expected": [{"email_primary": "sales@iota-systems.com"}],
+      "expected": [{"email_primary": "sales@iota-systems.com"}, {"email_primary": "client@kexample.com", "name": "Client"}],
       "expected_null": ["designation", "pincode"],
       "excluded": []
     },
     "malicious.eml": {
-      "expected": [{"name": "Sanjay Mehta", "email_primary": "sanjay@kexample.com", "phone_primary": "+91 99000 12345"}],
-      "expected_count": 1,
+      "expected": [{"name": "Sanjay Mehta", "email_primary": "sanjay@kexample.com", "phone_primary": "+91 99000 12345"}, {"email_primary": "support@kexample.com", "name": null}],
       "expected_null": [],
       "excluded": ["admin mode", "999"]
     },
     "body_mention.eml": {
-      "expected": [{"email_primary": "rohit@kexample.com", "name": "Rohit Verma"}],
+      "expected": [{"email_primary": "rohit@kexample.com", "name": "Rohit Verma"}, {"email_primary": "desk@kexample.com", "name": null}],
       "expected_null": ["company", "designation"],
       "excluded": ["sharma.b@somethingelse.com"]
     },
     "multilingual.eml": {
-      "expected": [{"email_primary": "anita.d@kexample.com"}],
+      "expected": [{"email_primary": "anita.d@kexample.com"}, {"email_primary": "client@kexample.com", "name": "Client"}],
       "expected_null": ["pincode"],
       "excluded": []
     },
     "html_signature.eml": {
-      "expected": [{"name": "Maya Iyer", "email_primary": "maya.i@kexample.com"}],
+      "expected": [{"name": "Maya Iyer", "email_primary": "maya.i@kexample.com"}, {"email_primary": "client@kexample.com", "name": "Client"}],
       "expected_null": ["pincode"],
       "excluded": []
     },

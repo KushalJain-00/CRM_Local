@@ -79,7 +79,10 @@ def _eml_sort_key(path: str) -> tuple:
     """Order by the email's own Date header; fall back to mtime then name."""
     try:
         with open(path, "rb") as fh:
-            headers = BytesHeaderParser(policy=policy.default).parse(fh)
+            # Status polling only needs the envelope. Never read an entire
+            # attachment (or an oversized malformed file) just to sort it.
+            prefix = fh.read(65536)
+        headers = BytesHeaderParser(policy=policy.default).parsebytes(prefix)
         date = headers.get("Date")
         if date:
             parsed = date.datetime if hasattr(date, "datetime") else None
@@ -137,6 +140,7 @@ async def scan(which: str = "all") -> dict:
         STATE.stats = {"files": 0, "new": 0, "merged": 0, "duplicates": 0, "errors": 0}
         STATE.say("info", f"Scan started ({which})")
         targets = ["eml", "crm"] if which == "all" else [which]
+        paused = False
         try:
             for silo in targets:
                 directory = cfg["eml_dir"] if silo == "eml" else cfg["crm_dir"]
@@ -166,6 +170,14 @@ async def scan(which: str = "all") -> dict:
                             else:
                                 STATE.stats["errors"] += 1
                                 STATE.say("error", f"{outcome.name}: {outcome.error}")
+                                failures = (outcome.error or "").split("; ")
+                                if (cfg.get("mode") == "structured_ai" and silo == "eml"
+                                        and all(any(reason in failure for reason in
+                                                    ("temporarily cooling down", "rate limited", "no provider configured"))
+                                                for failure in failures)):
+                                    paused = True
+                                    STATE.say("warn", "AI unavailable. Resume this folder scan after recovery.")
+                                    break
                         except Exception as exc:
                             STATE.stats["errors"] += 1
                             STATE.say("error", f"{os.path.basename(path)}: {exc}")
@@ -179,11 +191,14 @@ async def scan(which: str = "all") -> dict:
                                 pass
                 finally:
                     con.close()
-            STATE.say("ok", "Scan finished")
+                if paused:
+                    break
+            if not paused:
+                STATE.say("ok", "Scan finished")
         finally:
             STATE.running = False
             STATE.finished_at = datetime.now().isoformat(timespec="seconds")
-        return {"ok": True, "stats": dict(STATE.stats)}
+        return {"ok": True, "stats": dict(STATE.stats), "paused": paused}
 
 
 async def _watch_loop() -> None:

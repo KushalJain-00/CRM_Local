@@ -84,10 +84,21 @@ try {
     $result = $import | ConvertFrom-Json
     if ($result.results[0].status -ne "OK") { throw "Offline EML extraction failed." }
 
-    $staged = (Invoke-RestMethod "$base/api/staged-contacts").rows[0]
-    $approval = Invoke-RestMethod "$base/api/staged-contacts/$($staged.id)/approve" -Method Post
-    if ($approval.approved -ne 1) { throw "Staged contact was not approved." }
-    $contact = (Invoke-RestMethod "$base/api/contacts").rows[0]
+    $roles = @{ "audit@example.com" = "From"; "review@example.com" = "To";
+                "team@example.com" = "Cc"; "archive@example.com" = "Bcc" }
+    $staged = (Invoke-RestMethod "$base/api/staged-contacts").rows
+    if ($staged.Count -ne 4) { throw "Expected all four mailboxes in staged review." }
+    $body = @{staged_ids = @($staged.id); action = "approve"} | ConvertTo-Json
+    $approval = Invoke-RestMethod "$base/api/staged-contacts/approve" -Method Post -ContentType "application/json" -Body $body
+    if ($approval.approved -ne 4) { throw "Mailbox approval count differs from intake." }
+    $contacts = (Invoke-RestMethod "$base/api/contacts").rows
+    foreach ($address in $roles.Keys) {
+        $person = @($contacts | Where-Object { $_.email_primary -eq $address })
+        if ($person.Count -ne 1) { throw "Missing or duplicated approved mailbox: $address" }
+        $source = (Invoke-RestMethod "$base/api/contacts/$($person[0].id)").email_sources[0]
+        if ($source.email_role -ne $roles[$address]) { throw "Wrong email role for $address" }
+    }
+    $contact = $contacts | Where-Object { $_.email_primary -eq "audit@example.com" }
     $details = Invoke-RestMethod "$base/api/contacts/$($contact.id)"
     if ($details.email_primary -ne "audit@example.com" -or
         $details.email_sources[0].to_emails -notmatch "review@example.com" -or

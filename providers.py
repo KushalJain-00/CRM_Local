@@ -202,6 +202,8 @@ def build_request(entry: dict, system: str, user: str) -> tuple[str, dict, dict]
             "format": "json",
             "options": {"temperature": 0.1},
         }
+        if entry.get("structured_eml") and "qwen3.5" in model.lower():
+            payload["think"] = False
     elif spec.protocol == "gemini":
         payload = {
             "system_instruction": {"parts": [{"text": system}]},
@@ -222,6 +224,10 @@ def build_request(entry: dict, system: str, user: str) -> tuple[str, dict, dict]
         }
         if spec.json_mode:
             payload["response_format"] = {"type": "json_object"}
+        if (spec.id == "openrouter" and model.split(":")[0] == "nvidia/nemotron-3.5-lightning"
+                and entry.get("structured_eml")):
+            payload["reasoning"] = {"effort": "none"}
+            payload["max_tokens"] = 8192
     return chat_url(base, spec, model), headers_of(entry, spec), payload
 
 

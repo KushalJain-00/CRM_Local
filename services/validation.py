@@ -21,7 +21,7 @@ SEVERITY = {
 }
 ISSUE_CATEGORIES = tuple(SEVERITY.keys())
 
-_EMAIL_FULL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
+_EMAIL_FULL_RE = re.compile(r"^[\w.!#$%&'*+/=?^_\x60{|}~-]+@[\w.-]+\.[^\W\d_]{2,}$")
 _FILE_EXT_RE = re.compile(
     r"\.(?:png|jpe?g|gif|bmp|tiff?|pdf|docx?|xlsx?|pptx?|eml|msg|zip|csv|txt)$", re.I)
 _IMAGE_LOCAL_RE = re.compile(

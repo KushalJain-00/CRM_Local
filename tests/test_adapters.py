@@ -94,7 +94,8 @@ async def test_eml_adapter_basic():
     try:
         result = await adapter.extract(path)
         assert result.adapter == "eml"
-        assert len(result.contacts) == 1
+        assert [c.email_primary for c in result.contacts] == ["john@acme.com", "sales@x.com"]
+        assert result.contacts[1].name is None and result.contacts[1].phone_primary is None
         assert result.contacts[0].name == "John Doe"
         assert result.contacts[0].email_primary == "john@acme.com"
     finally:

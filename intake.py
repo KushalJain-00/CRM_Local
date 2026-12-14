@@ -8,6 +8,7 @@ import logging
 
 import config
 import db
+import llm
 from services import staging
 from services.extract import process_source
 from services.limits import MAX_TOTAL_SIZE
@@ -27,6 +28,7 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
     chain = chain or []
     options = options or {}
     results = []
+    pause = None
     counts = {"new": 0, "duplicate": 0, "merged": 0, "error": 0, "skipped": 0}
     total_size = 0
 
@@ -40,6 +42,11 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
             if job is not None and job["state"] == "cancelling":
                 break
             name = source_names[index] if source_names is not None else _display_name(uf_path)
+            structured_mail = (cfg or {}).get("mode") == "structured_ai" and name.lower().endswith(".eml")
+            if structured_mail:
+                pause = llm.provider_pause(chain, cfg.get("reliability"))
+                if pause:
+                    break
             try:
                 # A bare filename is relative to the data directory (a client
                 # that has no full path may send one).
@@ -71,6 +78,10 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
                         "imported": outcome.imported,
                     })
                 else:
+                    if structured_mail:
+                        pause = llm.provider_pause(chain, cfg.get("reliability"))
+                        if pause:
+                            break
                     counts["error"] += 1
                     results.append({"file": name, "status": "ERROR", "error": outcome.error})
             except Exception as exc:
@@ -87,13 +98,19 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
             finally:
                 con.commit()
                 if job is not None:
-                    job["completed"] += 1
+                    job["completed"] = len(results)
                     job["errors"] = counts["error"]
             await asyncio.sleep(0)
+        if pause:
+            pause["waiting"] = len(files) - len(results)
+            if job is not None:
+                job["pause"] = pause
         if run_id is not None:
+            con.execute("UPDATE extraction_runs SET files_processed=? WHERE id=?", (len(results), run_id))
             staging.close_extraction_run(
                 con, run_id, total_contacts,
                 status=("cancelled" if job is not None and job["state"] == "cancelling"
+                        else "paused" if pause
                         else "completed" if counts["error"] == 0 else "completed_with_errors"))
         con.commit()
     finally:
@@ -101,4 +118,9 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
 
     # Top-level ok means "request handled"; per-file failures are reported in
     # results[].status == "ERROR" (frontend contract — see tests/test_intake.py).
+    if pause:
+        for index in range(len(results), len(files)):
+            name = source_names[index] if source_names is not None else _display_name(files[index])
+            results.append({"file": name, "status": "PAUSED", "error": "Waiting for an available AI provider."})
+        return {"ok": True, "results": results, "counts": counts, "pause": pause}
     return {"ok": True, "results": results, "counts": counts}

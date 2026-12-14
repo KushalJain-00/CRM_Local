@@ -69,7 +69,7 @@ def load() -> dict:
         except Exception:
             # A corrupt config must not brick the app; fall back to defaults.
             pass
-    if cfg.get("mode") not in ("local_only", "ai_enrichment"):
+    if cfg.get("mode") not in ("local_only", "ai_enrichment", "structured_ai"):
         cfg["mode"] = "local_only"
     if cfg.get("import_policy") not in ("review_first", "always_stage", "smart_import"):
         cfg["import_policy"] = "review_first"

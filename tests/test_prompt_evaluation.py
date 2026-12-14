@@ -67,8 +67,7 @@ def test_eml_extraction_expectations(file_name):
     result = asyncio.run(adapter.extract(str(FILES / file_name)))
     found = result.contacts
 
-    if spec.get("expected_count") == 1:
-        assert len(found) == 1, f"{file_name}: expected exactly 1 contact, got {len(found)}"
+    assert len(found) == len(spec["expected"]), f"{file_name}: unexpected mailbox count"
 
     for exp in spec["expected"]:
         match = None
@@ -83,8 +82,6 @@ def test_eml_extraction_expectations(file_name):
                 break
         assert match is not None, f"{file_name}: no match for {exp}"
         for key, val in exp.items():
-            if key in ("email_primary", "name"):
-                continue
             got_val = getattr(match, key, None)
             if key == "phone_primary":
                 assert got_val and _digits(got_val) == _digits(val)

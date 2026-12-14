@@ -16,18 +16,16 @@ import db
 import llm
 from services import staging
 from services.approval import approve_ids
+from services.contract import SCHEMA_VERSION, validate_extraction_result
 from services.dedup import UNIQUE
 from services.keys import record_keys
-from services.adapters import (
-    get_adapter, eml_to_normalized, NormalizedContact,
-)
-from services.eml_processor import (
-    FIELD_KEYS, merge_fields, build_llm_prompt,
-)
+from services.adapters import get_adapter, NormalizedContact
+from services.eml_processor import FIELD_KEYS, build_llm_prompt
 from services.prompts import store as prompt_store
-from services.eml_fields import extract_contact_fields
+from services.eml_fields import evidence
 from services.ai_assist import assist_document
-from services.limits import MAX_FILE_SIZE
+from services.structured_eml import RetryableExtractionError, extract_rows, retain_body_mailboxes
+from services.limits import file_size_limit
 
 
 @dataclass
@@ -52,17 +50,18 @@ def _mark_error(con, path: str, exc: Exception, *, ledger_path: str) -> None:
     except OSError:
         size, mtime = 0, 0
     try:
-        db.mark_processed(con, ledger_path, size, mtime, "error", str(exc)[:300])
+        status = "retry" if isinstance(exc, RetryableExtractionError) else "error"
+        db.mark_processed(con, ledger_path, size, mtime, status, str(exc)[:300])
     except Exception:
         pass
 
 
-def _enrich_documents(contacts, candidates, name):
+def _enrich_documents(contacts, candidates, name, *, match_names=False):
     indexed = {}
 
     def index(contact):
         keys = record_keys(vars(contact))
-        for key in ("email_key", "phone_key"):
+        for key in ("email_key", "phone_key", "name_key"):
             if keys[key]:
                 indexed.setdefault((key, keys[key]), {})[id(contact)] = contact
 
@@ -72,6 +71,16 @@ def _enrich_documents(contacts, candidates, name):
         keys = record_keys(candidate)
         matches = {id(match): match for key in ("email_key", "phone_key")
                    for match in indexed.get((key, keys[key]), {}).values()}
+        if match_names:
+            if keys["email_key"]:
+                matches = indexed.get(("email_key", keys["email_key"]), {}) or {
+                    i: c for i, c in matches.items() if not c.email_primary}
+            if not matches and keys["name_key"]:
+                matches = {i: c for i, c in indexed.get(("name_key", keys["name_key"]), {}).items()
+                           if not (keys["email_key"] and c.email_primary)
+                           and not (candidate.get("company") and c.company and candidate["company"] != c.company)}
+                if len(matches) != 1:
+                    matches = {}
         if matches:
             if len(matches) != 1:
                 continue
@@ -86,8 +95,7 @@ def _enrich_documents(contacts, candidates, name):
                 contact.field_origin = {**(contact.field_origin or {}), key: "ai"}
                 evidence = candidate["field_evidence"].get(key)
                 if evidence:
-                    contact.field_evidence = {
-                        **evidence,**(contact.field_evidence or {}), key: evidence}
+                    contact.field_evidence = {**(contact.field_evidence or {}), key: evidence}
             index(contact)
         else:
             contact = NormalizedContact(source_file=name, **candidate)
@@ -96,21 +104,58 @@ def _enrich_documents(contacts, candidates, name):
 
 
 def _grounded_eml(payload, parsed):
-    if set(payload) != set(FIELD_KEYS):
+    if not isinstance(payload, dict) or set(payload) != set(FIELD_KEYS):
         return False
     sender = f"{parsed.sender_name[:100]} {parsed.sender_email[:254]}"
-    source = " ".join((parsed.signature_block or parsed.body_text[:2500]).casefold().split())
+    source = " ".join((parsed.signature_block or parsed.body_text or "")[:2500].casefold().split())
     sender = " ".join(sender.casefold().split())
+    fields = {}
+    proof = {}
     for key, value in payload.items():
         if value is None:
             continue
         if not isinstance(value, str) or not value.strip() or len(value) > 500:
             return False
         values = value.split(",") if key == "phone_secondary" else [value]
-        evidence = f"{sender} {source}" if key in ("name", "email") else source
-        if any(not part.strip() or " ".join(part.casefold().split()) not in evidence for part in values):
+        context = f"{sender} {source}" if key in ("name", "email") else source
+        if any(not part.strip() or " ".join(part.casefold().split()) not in context for part in values):
             return False
-    return True
+        field = {"email": "email_primary", "company": "company_name", "designation": "position"}.get(key, key)
+        fields[field] = value
+        proof[field] = evidence(value, "Sender enrichment", "low")
+    # Preserve the editable ten-field sender prompt while admitting its
+    # result through the same evidence contract as all other model output.
+    contact = {**fields, "field_evidence": proof, "confidence": "low"}
+    document = {"schema_version": SCHEMA_VERSION, "source_type": "eml", "contacts": [contact],
+                "companies": [], "emails": [], "call_logs": [], "warnings": [], "unmapped_fields": []}
+    return validate_extraction_result(document, "eml")[0] is not None
+
+
+async def _enrich_sender(result, chain, cfg, warnings):
+    sender = result.sender_context
+    contact = result.sender_contact
+    if contact is None or sender is None:
+        return
+
+    def valid(payload):
+        return _grounded_eml(payload, sender)
+
+    try:
+        ai, label = await llm.extract(
+            chain, build_llm_prompt(sender), system=prompt_store.text("eml"),
+            reliability=cfg.get("reliability"), validate_output=valid)
+    except Exception:
+        warnings.append("Sender AI enrichment failed. Local contacts were retained.")
+        return
+    if not valid(ai):
+        warnings.append(f"LLM skipped ({label}) — local fields only")
+        return
+    for key, value in ai.items():
+        field = "email_primary" if key == "email" else key
+        if value and not getattr(contact, field):
+            setattr(contact, field, value.strip())
+            contact.field_origin[field] = "ai"
+            contact.field_evidence[field] = evidence(value, "Sender enrichment", "low")
 
 
 async def process_source(con, path: str, *, chain: list | None = None,
@@ -130,13 +175,14 @@ async def process_source(con, path: str, *, chain: list | None = None,
         ledger_path = os.path.join(os.path.dirname(path), os.path.basename(path) + "-source", name)
     ext = os.path.splitext(name)[1].lower()
 
-    if cfg.get("mode", "local_only") != "ai_enrichment":
+    if cfg.get("mode", "local_only") not in ("ai_enrichment", "structured_ai"):
         chain = []
     policy = policy or cfg.get("import_policy", "review_first")
     writing = False
     try:
-        if os.path.getsize(path) > MAX_FILE_SIZE:
-            raise ValueError(f"file too large (max {MAX_FILE_SIZE // (1024 * 1024)}MB)")
+        size_limit = file_size_limit(name)
+        if os.path.getsize(path) > size_limit:
+            raise ValueError(f"file too large (max {size_limit // (1024 * 1024)} MiB)")
 
         adapter = get_adapter(path)
         if adapter is None:
@@ -159,33 +205,16 @@ async def process_source(con, path: str, *, chain: list | None = None,
             if parsed is None:
                 # Adapter kept the failure; surface it, never stage half an email.
                 raise ValueError(warnings[0] if warnings else "eml parse failed")
-            if chain:
-                prompt = build_llm_prompt(parsed)
-
-                def valid(payload):
-                    return _grounded_eml(payload, parsed)
-
-                ai, label = await llm.extract(
-                    chain, prompt, system=prompt_store.text("eml"),
-                    reliability=cfg.get("reliability"), validate_output=valid)
-                if ai and valid(ai):
-                    local, evidence, _ = extract_contact_fields(parsed)
-                    merged = merge_fields(local, ai)
-                    added = {key: value for key, value in ai.items() if value and not local.get(key)}
-                    contact = eml_to_normalized(merged, added, source_file=name)
-                    contact.field_evidence = {
-                        ("email_primary" if key == "email" else key):
-                        {"excerpt": value, "location": "email", "confidence": "low"}
-                        for key, value in added.items()
-                    }
-                    contact.field_evidence.update(evidence)
-                    contacts = [contact]
-                else:
-                    warnings.append(f"LLM skipped ({label}) — local fields only")
+            if cfg.get("mode") == "structured_ai":
+                candidates = await extract_rows(parsed, chain, cfg)
+                _enrich_documents(contacts, candidates, name, match_names=True)
+                retain_body_mailboxes(contacts, parsed, name)
+                for nc in contacts:
+                    nc.field_evidence = {**(nc.field_evidence or {}), "extraction_mode": "structured_ai"}
+            elif chain:
+                await _enrich_sender(result, chain, cfg, warnings)
             for nc in contacts:
-                nc.to_emails = parsed.to_emails or None
-                nc.cc_emails = parsed.cc_emails or None
-                nc.bcc_emails = parsed.bcc_emails or None
+                nc.source_file = name
 
         # ── Documents (.csv/.xlsx/.xls/.pdf/.txt): deterministic + AI gap-fill ──
         elif chain:
@@ -212,12 +241,6 @@ async def process_source(con, path: str, *, chain: list | None = None,
         )
 
         ids = staged["ids"]
-        if source_email_id is not None:
-            con.executemany(
-                "INSERT OR IGNORE INTO email_staged_links"
-                " (email_id, staged_contact_id, created_at) VALUES (?, ?, ?)",
-                [(source_email_id, sid, db.now_iso()) for sid in ids])
-
         imported = 0
         if policy == "smart_import":
             for sid in ids:

@@ -111,7 +111,16 @@
       "email_primary": "rohit@kexample.com",
       "phone_primary": "+91 99333 22110",
       "city": "Bengaluru",
-      "pincode": "560025"
+      "pincode": "560025",
+      "company": "Northwind Traders"
+    },
+    {
+      "name": null,
+      "email_primary": "sales@kexample.com"
+    },
+    {
+      "name": "Loop",
+      "email_primary": "loop@kexample.com"
     }
   ],
   "forwarded.eml": [
@@ -119,6 +128,10 @@
       "name": "Priya Nair",
       "email_primary": "priya.nair@kexample.com",
       "phone_primary": "+91 98220 11111"
+    },
+    {
+      "name": null,
+      "email_primary": "desk@kexample.com"
     }
   ],
   "role.eml": [
@@ -127,6 +140,10 @@
       "email_primary": "vikram.r@kexample.com",
       "phone_primary": "+91 99777 66661",
       "company": "Iota Ltd"
+    },
+    {
+      "name": null,
+      "email_primary": "support@kexample.com"
     }
   ]
 }

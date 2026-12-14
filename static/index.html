@@ -81,7 +81,6 @@
       <a class="brand" href="#/overview" onclick="showView('overview')" title="CRM Local — Overview">
         <span class="brand-mark" aria-hidden="true"><svg class="icon"><use href="#i-database"/></svg></span>
         <span class="brand-name">CRM Local</span>
-        <span class="brand-pill">Local</span>
       </a>
       <button type="button" class="btn-icon sidebar-collapse" id="sbToggleBtn" onclick="toggleSidebar()"
               aria-label="Collapse sidebar" aria-expanded="true" data-tip="Collapse" data-tipdir="right">
@@ -250,7 +249,7 @@
           <div class="page-head">
             <div class="page-head-text">
               <h2>Universal Extract</h2>
-              <p class="page-sub">Pull contacts out of spreadsheets, documents and emails. Files are read locally and never leave this machine.</p>
+              <p class="page-sub" id="extractModeInfo" aria-live="polite">Checking extraction settings…</p>
             </div>
           </div>
           <section class="card">
@@ -273,6 +272,8 @@
                 <svg class="icon"><use href="#i-sparkle"/></svg>Start extraction
               </button>
               <button type="button" class="btn btn-ghost" onclick="clearQueue()">Clear queue</button>
+              <button type="button" class="btn btn-secondary" id="retryFailed" onclick="retryFailedFiles()" hidden>Retry failed files</button>
+              <button type="button" class="btn btn-secondary" onclick="scanSavedFolders(this)">Scan saved folders</button>
               <span class="queue-summary num" id="queueSummary"></span>
             </div>
 
@@ -328,6 +329,7 @@
                   <th class="c-check"><input type="checkbox" id="stagedCheckAll" aria-label="Select all staged rows on this page"></th>
                   <th class="c-name" scope="col">Name</th>
                   <th class="c-email" scope="col">Email</th>
+                  <th scope="col">Email role</th>
                   <th class="c-phone" scope="col">Phone</th>
                   <th class="c-company" scope="col">Company</th>
                   <th class="c-review" scope="col">Review</th>
@@ -428,18 +430,19 @@
           <div class="page-head">
             <div class="page-head-text">
               <h2>Emails</h2>
-              <p class="page-sub">Emails discovered during extraction and how many contacts they relate to.</p>
+              <p class="page-sub">Open a message to see its recipients, extracted contacts and source text.</p>
             </div>
           </div>
           <div class="toolbar">
             <div class="search-field">
               <svg class="icon" aria-hidden="true"><use href="#i-search"/></svg>
-              <input type="search" id="emailSearch" placeholder="Search emails…" aria-label="Search emails" oninput="searchEmails()">
+              <input type="search" id="emailSearch" placeholder="Subject, sender or recipient…" aria-label="Search emails by subject, sender or recipient" oninput="searchEmails()">
             </div>
             <div class="toolbar-spacer"></div>
             <button type="button" class="btn-icon" id="emailsDensity" onclick="toggleDensity('emailsTable')" aria-label="Toggle row density" data-tip="Density" aria-pressed="false">
               <svg class="icon"><use href="#i-rows"/></svg>
             </button>
+            <button type="button" class="btn btn-secondary" id="recoverRecipients" onclick="recoverRecipients()" title="Stage missing To, Cc and Bcc addresses from all saved emails">Recover recipients</button>
             <button type="button" class="btn btn-secondary" onclick="exportEmails()">
               <svg class="icon"><use href="#i-download"/></svg>Export
             </button>
@@ -707,8 +710,10 @@
                 <label class="field">Extraction mode
                   <select id="extractionMode" class="select">
                     <option value="local_only">Local only</option>
-                    <option value="ai_enrichment">Use configured AI providers</option>
+                    <option value="ai_enrichment">AI enrichment (sender details)</option>
+                    <option value="structured_ai">Full-message AI extraction (all contacts and recipients)</option>
                   </select>
+                  <span class="field-help">Full-message mode sends recipient headers, including Cc and Bcc, and decoded text including earlier replies to your configured AI providers.</span>
                 </label>
                 <label class="field">Import policy
                   <select id="importPolicy" class="select">
@@ -754,9 +759,11 @@
 </aside>
 
 <!-- ══════════════════════════ Confirm dialog ══════════════════════════ -->
-<dialog id="confirmDialog" class="dialog" aria-labelledby="confirmTitle">
-  <span class="dialog-ic tone-warning" aria-hidden="true"><svg class="icon"><use href="#i-alert-triangle"/></svg></span>
-  <h2 id="confirmTitle">Are you sure?</h2>
+<dialog id="confirmDialog" class="dialog" aria-labelledby="confirmTitle" aria-describedby="confirmMessage">
+  <div class="dialog-heading">
+    <span class="dialog-ic tone-warning" aria-hidden="true"><svg class="icon"><use href="#i-alert-triangle"/></svg></span>
+    <h2 id="confirmTitle">Are you sure?</h2>
+  </div>
   <p id="confirmMessage"></p>
   <menu class="dialog-actions">
     <button type="button" class="btn btn-secondary" id="confirmCancel">Cancel</button>
