@@ -339,7 +339,7 @@ const VIEW_ICONS = {
 // One dispatch table for view → loader: swapView and refreshData share it.
 const VIEW_LOADERS = {
     overview: loadOverview,
-    extract: null,          // renderFileQueue is view content, not a fetch
+    extract: loadExtractionMode,
     staged: loadStagedContacts,
     contacts: loadContacts,
     emails: loadEmails,
@@ -361,7 +361,7 @@ function swapView(id) {
     S.currentView = id;
     closeMobileSidebar();   // navigating always closes the off-canvas drawer
     if (id === 'extract') renderFileQueue();
-    else if (VIEW_LOADERS[id]) VIEW_LOADERS[id]();
+    if (VIEW_LOADERS[id]) VIEW_LOADERS[id]();
     const want = '#/' + id;
     if (location.hash !== want) location.hash = want;
 }
@@ -705,6 +705,21 @@ function handleFiles(files) {
     if (rejected) toast(`${rejected} file${rejected > 1 ? 's' : ''} skipped — unsupported type.`, { type: 'error' });
 }
 
+async function loadExtractionMode() {
+    const info = document.getElementById('extractModeInfo');
+    try {
+        const { mode } = await api('/api/settings/mode');
+        const labels = {
+            local_only: 'Local only. Files are processed on this computer.',
+            ai_enrichment: 'AI enrichment uses your configured providers for sender details.',
+            structured_ai: 'Full-message AI sends message text and recipient headers, including Cc and Bcc, to your configured providers.',
+        };
+        info.textContent = labels[mode] || 'Check your extraction mode in Settings.';
+    } catch {
+        info.textContent = 'Could not load the current mode. Check Settings before importing.';
+    }
+}
+
 function syncExtractButtons() {
     const btn = document.getElementById('extractBtn');
     if (btn) btn.disabled = !fileQueue.some(q => q.status === 'queued');
@@ -717,6 +732,9 @@ function syncExtractButtons() {
 }
 
 function renderFileQueue() {
+    const retry = document.getElementById('retryFailed');
+    if (retry) retry.hidden = fileQueue.some(q => q.status === 'processing') ||
+        !fileQueue.some(q => q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name)));
     const el = document.getElementById('fileQueue');
     if (!el) return;
     if (!fileQueue.length) { el.innerHTML = ''; syncExtractButtons(); return; }
@@ -826,13 +844,37 @@ async function uploadBatches(queue, onBatch) {
     return report;
 }
 
-async function startExtraction() {
-    const valid = fileQueue.filter(q => q.status === 'queued');
+function retryFailedFiles() {
+    return startExtraction('failed');
+}
+
+async function scanSavedFolders(button) {
+    button.disabled = true;
+    button.textContent = 'Scanning folders…';
+    try {
+        const result = await api('/api/scan', { method: 'POST' });
+        if (!result.ok) throw new Error(result.error);
+        const stats = result.stats;
+        const status = result.paused ? ' Provider paused. Run the scan again to resume.' : '';
+        toast(`${fmtInt(stats.files)} files processed, ${fmtInt(stats.errors)} failed.${status}`, {
+            type: stats.errors ? 'error' : 'success',
+        });
+        loadOverview();
+    } catch (error) {
+        toast(error.message, { type: 'error' });
+    } finally {
+        button.textContent = 'Scan saved folders';
+        button.disabled = false;
+    }
+}
+
+async function startExtraction(status = 'queued') {
+    const valid = fileQueue.filter(q => q.status === status && ACCEPT_EXTS.includes(fileExt(q.file.name)));
     if (!valid.length) return;
     const btn = document.getElementById('extractBtn');
     const progress = document.getElementById('progress');
     const fill = document.getElementById('progressFill');
-    const progressbar = document.getElementById('progress');
+    const progressbar = progress.querySelector('[role="progressbar"]');
     const text = document.getElementById('progressText');
     const results = document.getElementById('extractResults');
     const dz = document.getElementById('dropZone');
@@ -1254,8 +1296,14 @@ function emlEvidenceHTML(c) {
     try { proof = JSON.parse(c.field_evidence || '{}'); } catch { return ''; }
     const labels = [['name', 'Name'], ['email_primary', 'Email'], ['phone_primary', 'Phone'],
         ['company', 'Company'], ...ADDITIONAL_CONTACT_FIELDS];
-    const rows = labels.filter(([key]) => proof?.[key]?.excerpt).map(([key, label]) =>
-        `<dt>${esc(label)}</dt><dd>${esc(proof[key].excerpt)} <small>(${esc(proof[key].location)})</small></dd>`);
+    const rows = labels.filter(([key]) => proof?.[key]?.excerpt).map(([key, label]) => {
+        const origin = proof.field_origin?.[key] || proof.field_origin?.source;
+        const method = origin === 'ai' ? 'AI · ' : origin === 'local' ? 'Local · ' : '';
+        return `<dt>${esc(label)}</dt><dd>${esc(proof[key].excerpt)} <small>(${method}${esc(proof[key].location)})</small></dd>`;
+    });
+    if (proof?.extraction_mode === 'structured_ai') {
+        rows.unshift('<dt>Extraction</dt><dd>Full-message AI with local mailbox checks</dd>');
+    }
     const roles = [...new Set((proof?.mailboxes || []).map(box => box.role))];
     if (roles.length) rows.unshift(`<dt>Role in email</dt><dd>${esc(roles.join(', '))}</dd>`);
     if (Array.isArray(proof?.additional_emails) && proof.additional_emails.length) {
@@ -1620,7 +1668,7 @@ function renderStagedContactsTable(staged, total, page, pageSize, onPageChange, 
     const rows = visibleStagedRows();
     if (!rows.length) {
         const filtered = staged && staged.length;
-        tbody.innerHTML = `<tr><td colspan="10">${emptyStateHTML({
+        tbody.innerHTML = `<tr><td colspan="11">${emptyStateHTML({
             icon: 'i-inbox',
             title: filtered ? 'Nothing matches these filters' : 'No staged contacts awaiting review',
             hint: filtered ? 'Adjust the search or status filter.' : 'Newly extracted contacts land here for a quick decision.',
@@ -1638,11 +1686,13 @@ function renderStagedContactsTable(staged, total, page, pageSize, onPageChange, 
         const dedupStatus = sc.dedup_status || 'NOT_CHECKED';
         const importStatus = sc.import_status || 'NOT_IMPORTED';
         const b = stagedBadge(reviewStatus, dedupStatus, importStatus);
-        const name = sc.name || '(no name)';
+        const name = sc.company_only ? 'Company only' : sc.name || '(no name)';
+        if (sc.company_only && reviewStatus === 'APPROVED') b.importBadge = 'Company saved';
         return `<tr data-id="${sc.id}" data-idx="${idx}" class="${idx === stagedCursor ? 'is-kbd-target' : ''}">
             <td class="c-check"><input type="checkbox" class="row-check" data-id="${sc.id}" aria-label="Select ${esc(name)}"></td>
             <td class="c-name"><span class="name-cell"><span class="avatar" aria-hidden="true">${esc(initials(name))}</span><span class="cell" title="${esc(name)}">${esc(name)}</span></span></td>
             <td class="c-email"><span class="cell mono" title="${esc(sc.email || '')}">${esc(sc.email || '—')}</span></td>
+            <td>${esc((sc.email_roles || []).join(', ') || '—')}</td>
             <td class="c-phone"><span class="cell mono" title="${esc(sc.phone_primary || '')}">${esc(sc.phone_primary || '—')}</span></td>
             <td class="c-company"><span class="cell" title="${esc(sc.company || '')}">${esc(sc.company || '—')}</span></td>
             <td class="c-review">${b.reviewBadge}</td>
@@ -1728,6 +1778,7 @@ function viewStagedDetail(stagedId) {
     if (!c) return;
     const name = c.name || '(no name)';
     const b = stagedBadge(c.review_status || 'NEW', c.dedup_status || 'NOT_CHECKED', c.import_status || 'NOT_IMPORTED');
+    if (c.company_only && c.review_status === 'APPROVED') b.importBadge = 'Company saved';
     const html = `
         <div class="dsec">
             ${profileHeaderHTML(c)}
@@ -1881,7 +1932,8 @@ function renderHistoryTable() {
             ? '<span class="badge badge-success"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>OK</span>'
             : `<span class="badge badge-error"><svg class="icon" aria-hidden="true"><use href="#i-x-circle"/></svg>${esc(r.status || 'unknown')}</span>`;
         return `<tr>
-            <td class="c-file"><span class="cell mono" title="${esc(r.file || '')}">${esc(r.file || 'unknown')}</span></td>
+            <td class="c-file"><span class="cell mono" title="${esc(r.file || '')}">${esc(r.file || 'unknown')}</span>
+                ${!ok && r.detail ? `<small>${esc(r.detail)}</small>` : ''}</td>
             <td class="c-status">${badge}</td>
             <td class="c-count td-num">${fmtInt(r.contacts_found || 0)}</td>
             <td class="c-date"><span class="cell mono" title="${esc(r.processed_at || '')}">${esc(fmtDateTime(r.processed_at))}</span></td>

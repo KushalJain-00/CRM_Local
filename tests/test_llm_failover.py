@@ -125,6 +125,30 @@ def test_retry_after_is_shorter_than_backoff(monkeypatch):
     assert sleeps and all(s <= 0.5 + 0.25 for s in sleeps)
 
 
+def test_daily_quota_does_not_block_second_account_on_same_model(monkeypatch):
+    first, second = _chain("openrouter/m", "openrouter/m")
+    second["api_key"] = "second-fixture"
+    calls = []
+
+    async def post(url, headers, payload, timeout=None):
+        calls.append(url)
+        if len(calls) == 1:
+            failed = FakeResponse({}, status=429)
+            failed.headers = {"X-RateLimit-Remaining": "0",
+                              "X-RateLimit-Reset": str(int(time.time() + 3600) * 1000)}
+            llm._raise_on_status(failed)
+        return _ok('{"name":"Ann"}')
+
+    monkeypatch.setattr(llm, "_post", post)
+    sleeps = _no_sleep(monkeypatch)
+    for _ in range(2):
+        result, _ = asyncio.run(llm.extract([first, second], "p"))
+        assert result == {"name": "Ann"}
+    assert len(calls) == 3 and not sleeps
+    assert llm.breaker_blocked(first, llm.default_reliability())
+    assert not llm.breaker_blocked(second, llm.default_reliability())
+
+
 def test_json_repair_recovers_once(monkeypatch):
     prompts = []
 

@@ -2,7 +2,7 @@
 import db
 from services.company_lookup import CompanyDirectory
 from services.keys import name_key, normalize_email, phone_key, record_keys
-from services.staging import email_roles
+from services.staging import company_only, email_roles
 
 
 _CONTACT_FIELD_MAP = {
@@ -113,6 +113,20 @@ def approve_ids(con, staged_ids: list[int]) -> dict:
             continue
         if sc["review_status"] == "APPROVED":
             already += 1  # replay-safe: never double-commit
+            continue
+        if company_only(sc):
+            now = db.now_iso()
+            company_id = companies.resolve(sc["company"], sc["website"], now=now)
+            if company_id is None:
+                failed += 1
+                continue
+            # import_status describes contact creation. A standalone company
+            # has no associated person and must never create a blank contact.
+            con.execute(
+                "UPDATE staged_contacts SET review_status='APPROVED', pushed_to_crm=1,"
+                " field_evidence=json_set(field_evidence, '$.company_id', ?),"
+                " reviewed_at=?, updated_at=? WHERE id=?", (company_id, now, now, staged_id))
+            approved += 1
             continue
         existing = _find_contact_by_identity(con, sc["email"], sc["phone_primary"], sc["name"])
 

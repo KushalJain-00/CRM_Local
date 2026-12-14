@@ -885,7 +885,7 @@ def counts():
         con.close()
 
 def is_processed(con, path, size, mtime):
-    r = con.execute("SELECT 1 FROM processed_files WHERE path=? AND size=? AND mtime=?",
+    r = con.execute("SELECT 1 FROM processed_files WHERE path=? AND size=? AND mtime=? AND status!='retry'",
                     (path, size, mtime)).fetchone()
     return r is not None
 

@@ -38,6 +38,13 @@ def email_roles(raw_evidence):
         return []
 
 
+def company_only(row):
+    return (row["source_type"] == "eml" and bool(row["company"])
+            and not any(row[k] for k in ("name", "email", "email_secondary", "phone_primary",
+                                         "phone_secondary", "whatsapp"))
+            and read_email_evidence(row["field_evidence"]).get("company_only") is True)
+
+
 def _dedup_vs_canonical(con, d: dict) -> tuple[str, list[int]]:
     """Band the staged record against canonical contacts. Human decides; we report."""
     keys = record_keys(d)
@@ -97,6 +104,9 @@ def stage_contacts(con, contacts: list[dict], *, source_type: str, source_file: 
         d.setdefault("email_primary", d.get("email"))
         keys = record_keys(d)
         batch_key = identity_key(d)
+        if (d.get("field_evidence") or {}).get("company_only") and d.get("company"):
+            # A legal suffix can distinguish two standalone companies.
+            batch_key = ("company", d["company"].casefold().strip(), keys["website_key"])
         if batch_key != ("n", None, None):
             if batch_key in seen_keys:
                 counts["batch_duplicates"] += 1

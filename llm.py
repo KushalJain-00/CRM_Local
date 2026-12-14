@@ -3,6 +3,7 @@
 # execution policy: bounded retries, backoff, deadlines, JSON repair,
 # failover in strict chain order, circuit breaker and diagnostics.
 import asyncio
+import hashlib
 import json
 import random
 import re
@@ -167,6 +168,12 @@ def _raise_on_status(resp: httpx.Response) -> None:
             ra = resp.headers.get("Retry-After")
             if ra:
                 retry_after = min(float(ra), BREAKER_COOLDOWN_S * 10)
+            elif resp.status_code == 429 and resp.headers.get("X-RateLimit-Remaining") == "0":
+                reset = float(resp.headers.get("X-RateLimit-Reset", 0))
+                if reset > 1e12:  # Some providers use epoch milliseconds.
+                    reset /= 1000
+                if reset > time.time():
+                    retry_after = min(reset - time.time(), 86400)
         except (TypeError, ValueError):
             retry_after = None
         raise providers.classify_status(resp.status_code, resp.text[:200], retry_after)
@@ -190,8 +197,20 @@ def _sleep_for(err: ProviderError, attempt: int, rel: dict) -> float:
 # ── Circuit breaker ─────────────────────────────────────────────────────────
 
 def _breaker_key(entry: dict) -> tuple:
+    # Different accounts may have independent quotas for the same model.
+    account = hashlib.sha256((entry.get("api_key") or "").encode()).digest()
     return (entry.get("provider", ""), entry.get("model", ""),
-            (entry.get("base_url") or "").rstrip("/"))
+            (entry.get("base_url") or "").rstrip("/"), account)
+
+
+def _long_cooldown(entry, err, rel):
+    if err.code != "HTTP 429" or (err.retry_after or 0) <= rel["backoff_max_s"]:
+        return False
+    _BREAKER_STATE[_breaker_key(entry)] = {
+        "failures": int(rel.get("fail_threshold", _BREAKER_THRESHOLD)),
+        "open_until": time.time() + err.retry_after,
+    }
+    return True
 
 
 def breaker_blocked(entry: dict, rel: dict) -> bool:
@@ -207,7 +226,7 @@ def _breaker_record(entry: dict, rel: dict, failed: bool) -> None:
     if failed:
         st["failures"] += 1
         if st["failures"] >= int(rel.get("fail_threshold", _BREAKER_THRESHOLD)):
-            st["open_until"] = time.time() + float(rel.get("cooldown_s", BREAKER_COOLDOWN_S))
+            st["open_until"] = max(st["open_until"], time.time() + float(rel.get("cooldown_s", BREAKER_COOLDOWN_S)))
     else:
         _BREAKER_STATE.pop(key, None)  # success closes the breaker (auto-recovery)
 
@@ -256,6 +275,8 @@ async def _run_entry(entry: dict, system: str, prompt: str, rel: dict,
                                      timeout=float(rel.get("timeout_s", TIMEOUT)))
         except ProviderError as err:
             err.message = _redact(err.message, entry)
+            if _long_cooldown(entry, err, rel):
+                return None, f"{label}: rate limited (retry in {int(err.retry_after)}s)"
             if err.category == "permanent":
                 return None, f"{label}: {err.message}"  # never retried (Part 6 @B)
             if attempt < attempts - 1:
@@ -270,12 +291,15 @@ async def _run_entry(entry: dict, system: str, prompt: str, rel: dict,
             if time.time() >= deadline:
                 break
             repair_user = prompt + REPAIR_USER_SUFFIX.format(
-                issues="previous response was not a parseable JSON object with the required schema")
+                issues=getattr(validate_output, "feedback", "") or
+                "previous response was not a parseable JSON object with the required schema")
             try:
                 raw2 = await _one_attempt(entry, system, repair_user,
                                           timeout=float(rel.get("timeout_s", TIMEOUT)))
             except ProviderError as err:
                 err.message = _redact(err.message, entry)
+                if _long_cooldown(entry, err, rel) or err.code == "HTTP 429":
+                    return None, f"{label}: rate limited during repair"
                 if err.category == "permanent":
                     break
                 continue  # transient repair failure: try the repair once more
@@ -305,6 +329,7 @@ async def extract(chain: list, prompt: str, *, system: str | None = None,
         if breaker_blocked(entry, rel):
             rec.update(category="transient",
                        reason="circuit breaker open (recent failures)")
+            failures.append(f"{label}: temporarily cooling down after provider failures")
             LAST_RUN.append(rec)
             continue
         try:

@@ -339,15 +339,6 @@
   .brand:hover .brand-mark { transform: translateY(-1px) rotate(-3deg); }
   .brand-mark .icon { width: 16px; height: 16px; }
   .brand-name { font-size: var(--fs-14); font-weight: 650; letter-spacing: -0.01em; white-space: nowrap; }
-  .brand-pill {
-    font-family: var(--font-mono);
-    font-size: 10px; font-weight: 600; letter-spacing: 0.08em;
-    color: var(--accent-text);
-    background: color-mix(in oklch, var(--accent) 10%, transparent);
-    border: 1px solid color-mix(in oklch, var(--accent) 22%, transparent); border-radius: var(--r-pill);
-    padding: 1px 7px; white-space: nowrap;
-    text-transform: uppercase;
-  }
 
   .sidebar-collapse { margin-left: auto; }
   .sidebar-collapse .icon { transition: transform var(--dur-base) var(--ease-enter); }
@@ -409,7 +400,7 @@
 
   /* collapsed rail */
   html.sb-collapsed .sidebar { width: var(--sidebar-w-collapsed); }
-  html.sb-collapsed .brand-name, html.sb-collapsed .brand-pill,
+  html.sb-collapsed .brand-name,
   html.sb-collapsed .nav-heading, html.sb-collapsed .nav-label,
   html.sb-collapsed .sidebar-kbd .nav-label, html.sb-collapsed .sidebar-kbd kbd { display: none; }
   html.sb-collapsed .sidebar-header { padding-left: var(--s-3); padding-right: var(--s-3); }
@@ -1006,9 +997,7 @@
   /* extraction progress + results */
   .progress { display: flex; align-items: center; gap: var(--s-3); margin-top: var(--s-4); }
   .progress-bar { flex: 1; height: 6px; border-radius: 999px; background: var(--surface-inset); overflow: hidden; }
-  .progress-fill { height: 100%; width: 0; background: linear-gradient(90deg, var(--accent-hover), var(--accent)); border-radius: 999px; transition: width var(--dur-base) var(--ease-enter); position: relative; overflow: hidden; }
-  .progress-fill::after { content: ""; position: absolute; inset: 0; background: linear-gradient(105deg, transparent 40%, rgb(255 255 255 / 28%) 50%, transparent 60%); animation: shimmer-fill 1.2s linear infinite; }
-  @keyframes shimmer-fill { from { transform: translateX(-100%); } to { transform: translateX(100%); } }
+  .progress-fill { height: 100%; width: 0; background: var(--accent); border-radius: 999px; transition: width var(--dur-base) var(--ease-enter); }
   .progress-text { font-family: var(--font-mono); font-size: var(--fs-12); color: var(--text-secondary); font-variant-numeric: tabular-nums; }
 
   .results { display: flex; flex-direction: column; gap: var(--s-2); margin-top: var(--s-4); }
@@ -1271,13 +1260,10 @@
       dialog.dialog[open]:not(.is-closing) { opacity: 0; transform: translateY(8px) scale(0.98); }
     }
   }
-  .dialog-ic {
-    display: grid; place-items: center;
-    width: 40px; height: 40px; border-radius: var(--r-panel);
-    margin-bottom: var(--s-3);
-  }
+  .dialog-heading { display: flex; align-items: center; gap: var(--s-2); margin-bottom: var(--s-2); }
+  .dialog-heading .dialog-ic { display: flex; flex: none; background: transparent; }
   .dialog-ic .icon { width: 20px; height: 20px; }
-  dialog h2 { font-size: var(--fs-16); margin-bottom: var(--s-1); }
+  dialog h2 { font-size: var(--fs-16); overflow-wrap: anywhere; }
   dialog p { font-size: var(--fs-14); color: var(--text-secondary); }
   .dialog-actions { display: flex; justify-content: flex-end; gap: var(--s-2); margin-top: var(--s-5); }
 
@@ -1428,7 +1414,6 @@
 @media (max-width: 1100px) {
   html:not(.sb-force-expanded) .sidebar { width: var(--sidebar-w-collapsed); }
   html:not(.sb-force-expanded) .brand-name,
-  html:not(.sb-force-expanded) .brand-pill,
   html:not(.sb-force-expanded) .nav-heading,
   html:not(.sb-force-expanded) .nav-label,
   html:not(.sb-force-expanded) .sidebar-kbd .nav-label,
@@ -1452,7 +1437,7 @@
     transition: transform var(--dur-base) var(--ease-enter);
     box-shadow: var(--shadow-2);
   }
-  html:not(.sb-force-expanded) .brand-name, html:not(.sb-force-expanded) .brand-pill,
+  html:not(.sb-force-expanded) .brand-name,
   html:not(.sb-force-expanded) .nav-heading, html:not(.sb-force-expanded) .nav-label { display: flex; }
   html:not(.sb-force-expanded) .nav-item { justify-content: flex-start; padding: 6px 10px; gap: 10px; }
   html:not(.sb-force-expanded) .nav-badge { position: static; margin-left: auto; }
@@ -1476,7 +1461,7 @@
     scroll-behavior: auto !important;
   }
   .skel { animation: none !important; }
-  .sidebar, .drawer-panel, .toast, .dropzone.drag, .progress-fill::after, .nav-badge { transition: none !important; animation: none !important; }
+  .sidebar, .drawer-panel, .toast, .dropzone.drag, .progress-fill, .nav-badge { transition: none !important; animation: none !important; }
   .kpi-card:hover, .attention-item:hover, .profile-card:hover, .btn-primary:hover, .nav-item:hover { transform: none !important; }
 }
 

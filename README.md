@@ -25,6 +25,10 @@ Windows SmartScreen may warn about an unsigned installer. Choose **More info →
 
 ### Importing email contacts
 
+For model-assisted extraction across a whole email, choose **Settings → Processing → Full-message AI extraction (all contacts and recipients)**. This sends the mailbox headers and decoded message text, including quoted correspondence, to your configured providers. Results appear in **Staged review** with email roles, company names and supporting evidence.
+
+For a large archive, keep the originals in the configured EML folder and use **Extract → Scan saved folders**. Each completed file is committed separately. Run the scan again after an interruption or provider failure to resume. For a browser upload, **Retry failed files** works while the selected files remain in the open tab. After closing the tab, select the failed originals again. Check the processing history for per-file errors.
+
 On **Extract**, select or drop the original EML files. Each address in From, To, Cc and Bcc gets a staged contact with its role. An address appearing in multiple roles shares one row for that message. Company names, titles and alternate contact details carry evidence when the message identifies their owner. A Bcc address can be recovered only from a copy that contains it.
 
 Open **Emails** and select a subject to inspect the saved message and its contacts. For mail imported with an older version, choose **Recover recipients** to stage missing addresses from saved headers. Review the results in **Staged review**. Repeating recovery preserves prior edits and dismissals.

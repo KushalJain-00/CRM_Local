@@ -25,7 +25,7 @@ class ProviderIn(BaseModel):
     enabled: bool = True
 
 class ModeIn(BaseModel):
-    mode: Literal["local_only", "ai_enrichment"]
+    mode: Literal["local_only", "ai_enrichment", "structured_ai"]
     import_policy: Literal["review_first", "always_stage", "smart_import"] = "review_first"
 
 MASKED_KEY = "********"

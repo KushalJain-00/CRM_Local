@@ -24,6 +24,7 @@ from services.eml_processor import FIELD_KEYS, build_llm_prompt
 from services.prompts import store as prompt_store
 from services.eml_fields import evidence
 from services.ai_assist import assist_document
+from services.structured_eml import RetryableExtractionError, extract_rows, retain_body_mailboxes
 from services.limits import file_size_limit
 
 
@@ -49,17 +50,18 @@ def _mark_error(con, path: str, exc: Exception, *, ledger_path: str) -> None:
     except OSError:
         size, mtime = 0, 0
     try:
-        db.mark_processed(con, ledger_path, size, mtime, "error", str(exc)[:300])
+        status = "retry" if isinstance(exc, RetryableExtractionError) else "error"
+        db.mark_processed(con, ledger_path, size, mtime, status, str(exc)[:300])
     except Exception:
         pass
 
 
-def _enrich_documents(contacts, candidates, name):
+def _enrich_documents(contacts, candidates, name, *, match_names=False):
     indexed = {}
 
     def index(contact):
         keys = record_keys(vars(contact))
-        for key in ("email_key", "phone_key"):
+        for key in ("email_key", "phone_key", "name_key"):
             if keys[key]:
                 indexed.setdefault((key, keys[key]), {})[id(contact)] = contact
 
@@ -69,6 +71,16 @@ def _enrich_documents(contacts, candidates, name):
         keys = record_keys(candidate)
         matches = {id(match): match for key in ("email_key", "phone_key")
                    for match in indexed.get((key, keys[key]), {}).values()}
+        if match_names:
+            if keys["email_key"]:
+                matches = indexed.get(("email_key", keys["email_key"]), {}) or {
+                    i: c for i, c in matches.items() if not c.email_primary}
+            if not matches and keys["name_key"]:
+                matches = {i: c for i, c in indexed.get(("name_key", keys["name_key"]), {}).items()
+                           if not (keys["email_key"] and c.email_primary)
+                           and not (candidate.get("company") and c.company and candidate["company"] != c.company)}
+                if len(matches) != 1:
+                    matches = {}
         if matches:
             if len(matches) != 1:
                 continue
@@ -163,7 +175,7 @@ async def process_source(con, path: str, *, chain: list | None = None,
         ledger_path = os.path.join(os.path.dirname(path), os.path.basename(path) + "-source", name)
     ext = os.path.splitext(name)[1].lower()
 
-    if cfg.get("mode", "local_only") != "ai_enrichment":
+    if cfg.get("mode", "local_only") not in ("ai_enrichment", "structured_ai"):
         chain = []
     policy = policy or cfg.get("import_policy", "review_first")
     writing = False
@@ -193,7 +205,13 @@ async def process_source(con, path: str, *, chain: list | None = None,
             if parsed is None:
                 # Adapter kept the failure; surface it, never stage half an email.
                 raise ValueError(warnings[0] if warnings else "eml parse failed")
-            if chain:
+            if cfg.get("mode") == "structured_ai":
+                candidates = await extract_rows(parsed, chain, cfg)
+                _enrich_documents(contacts, candidates, name, match_names=True)
+                retain_body_mailboxes(contacts, parsed, name)
+                for nc in contacts:
+                    nc.field_evidence = {**(nc.field_evidence or {}), "extraction_mode": "structured_ai"}
+            elif chain:
                 await _enrich_sender(result, chain, cfg, warnings)
             for nc in contacts:
                 nc.source_file = name
