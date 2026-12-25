@@ -20,28 +20,27 @@ const S = {
     emailsPageSize: 50,
     contacts: [],
     emails: [],
-    // Staged contact state
-    stagedReviewPage: 1,
-    stagedPageSize: 20,
-    // Added by redesign (additive)
     contactsTotal: 0,
     contactsFiltered: [],
     profileContacts: [],
     emailsTotal: 0,
     historyRows: [],
-    stagedTotal: 0,
     _kpiPrev: {},
 };
 
-let fileQueue = [];                    // [{file, status, error, progress, contactsFound}]
-let stagedContactsCache = [];          // populated by loadStagedContacts (fixes old bug: was never filled)
+let fileQueue = [];  // Browser selections only, until the server acknowledges them.
+let upload = {state: 'empty', files: []};
+let scan = {state: 'empty', files: []};
+let queueBusy = false;
+let queueReady = false;
+let queueTimer, queueVersion = 0;
+const queuePages = {fileQueue: 1, scanQueue: 1};
 let settingsWorking = null;            // working copy of settings.chain for editing
 let reliabilityWorking = null;         // working copy of the reliability editor payload
 let settingsDirtyFlag = false;
 const contactsSort = { key: 'id', dir: 'desc' };
 let historySort = { key: 'processed_at', dir: 'desc' };
 let emailsSort = { key: 'date', dir: 'desc' };
-let stagedCursor = -1;                 // keyboard triage row index
 
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
@@ -92,7 +91,6 @@ function initials(name) {
     return ((parts[0][0] || '') + (parts[1] ? parts[1][0] : '')).toUpperCase();
 }
 
-// One accessor: staged rows carry `email`, canonical rows `email_primary`.
 // Shared avatar + name/company header for the drawers and profile cards.
 function profileHeaderHTML(c, opts) {
     opts = opts || {};
@@ -319,7 +317,6 @@ function syncAuthSession() {}
 const VIEW_TITLES = {
     overview: 'Overview',
     extract: 'Universal Extract',
-    staged: 'Staged review',
     contacts: 'Contacts',
     emails: 'Emails',
     profiles: 'Customer Profiles',
@@ -331,7 +328,7 @@ const VIEW_TITLES = {
 
 // One label list + icon map: palette, titles and swapView all derive.
 const VIEW_ICONS = {
-    overview: 'i-dashboard', extract: 'i-upload', staged: 'i-inbox',
+    overview: 'i-dashboard', extract: 'i-upload',
     contacts: 'i-users', emails: 'i-mail', profiles: 'i-contact',
     analytics: 'i-chart', quality: 'i-shield', history: 'i-history', settings: 'i-settings',
 };
@@ -340,7 +337,6 @@ const VIEW_ICONS = {
 const VIEW_LOADERS = {
     overview: loadOverview,
     extract: loadExtractionMode,
-    staged: loadStagedContacts,
     contacts: loadContacts,
     emails: loadEmails,
     profiles: loadCustomerProfiles,
@@ -361,6 +357,7 @@ function swapView(id) {
     S.currentView = id;
     closeMobileSidebar();   // navigating always closes the off-canvas drawer
     if (id === 'extract') renderFileQueue();
+    if (id === 'overview') refreshQueues();
     if (VIEW_LOADERS[id]) VIEW_LOADERS[id]();
     const want = '#/' + id;
     if (location.hash !== want) location.hash = want;
@@ -414,7 +411,8 @@ function closeMobileSidebar() {
 
 // One hash parse for writer, listener and boot.
 function parseHash() {
-    return location.hash.replace(/^#\/?/, '');
+    const view = location.hash.replace(/^#\/?/, '');
+    return view === 'staged' ? 'contacts' : view;
 }
 
 window.addEventListener('hashchange', () => {
@@ -426,7 +424,7 @@ async function refreshData() {
     const btn = document.getElementById('refreshBtn');
     setBusy(btn, true);
     try {
-        await loadOverview();               // refresh KPIs + staged badge everywhere
+        await loadOverview();               // refresh KPIs
         const loader = VIEW_LOADERS[S.currentView];
         if (loader) await loader();
     } catch (e) { /* loaders handle their own errors */ }
@@ -549,20 +547,6 @@ function renderSpark(svg, values) {
         `<circle cx="${last[0]}" cy="${last[1]}" r="2" fill="var(--accent)" stroke-dasharray="1 1.4" stroke-width="1"/>`;
 }
 
-const STAGED_COUNT_KEYS = ['staged', 'staged_pending', 'staged_awaiting_review', 'pending_review'];
-
-function updateStagedBadge(counts) {
-    const badge = document.getElementById('staged-badge');
-    if (!badge) return;
-    const n = counts ? firstCount(counts, STAGED_COUNT_KEYS) : null;
-    if (typeof n === 'number' && n > 0) {
-        badge.textContent = fmtInt(n);
-        badge.hidden = false;
-    } else {
-        badge.hidden = true;
-    }
-}
-
 function firstCount(counts, keys) {
     for (const k of keys) {
         if (counts[k] !== undefined && counts[k] !== null) return Number(counts[k]);
@@ -572,7 +556,6 @@ function firstCount(counts, keys) {
 
 function renderAttention(counts) {
     const defs = [
-        { el: 'attention-staged', countEl: 'kpi-staged', keys: STAGED_COUNT_KEYS },
         { el: 'attention-invalid-emails', countEl: 'kpi-dupes-att-emails', keys: ['invalid_emails'] },
         { el: 'attention-duplicates', countEl: 'kpi-dupes', keys: ['duplicates'] },
         { el: 'attention-missing', countEl: 'kpi-att-missing', keys: ['incomplete_records'] },
@@ -631,7 +614,7 @@ async function loadOverview() {
         setKpi('kpi-new', Number(counts.new || 0));
 
         // Data completeness — computed only from fields the API actually returns.
-        const total = (Number(counts.crm) || 0) + (Number(counts.eml_contacts) || 0);
+        const total = Number(counts.crm) || 0;
         const incomplete = counts.incomplete_records;
         if (incomplete !== undefined && incomplete !== null && total > 0) {
             const completeness = Math.max(0, Math.round(((total - Number(incomplete)) / total) * 100));
@@ -646,7 +629,7 @@ async function loadOverview() {
 
         renderTrends(status);
         renderAttention(counts);
-        updateStagedBadge(counts);
+        $('#importPrevious').hidden = !counts.previous_imports;
         await renderActivity(status);
         hideBanner('contactsBanner');
     } catch (e) {
@@ -687,22 +670,21 @@ function handleDrop(e) {
 
 function handleFiles(files) {
     const list = Array.from(files || []);
-    if (!list.length) return;
-    for (const f of list) {
-        const ext = fileExt(f.name);
-        const supported = ACCEPT_EXTS.includes(ext);
-        fileQueue.push({
-            file: f,
-            status: supported ? 'queued' : 'failed',
-            error: supported ? '' : `Unsupported file type (.${ext || 'none'}). Accepted: XLSX, XLS, CSV, PDF, TXT, EML.`,
-            progress: 0,
-            contactsFound: null,
-        });
+    $('#fileInput').value = '';
+    if (!list.length || queueBusy || uploadPending()) return;
+    const rejected = [];
+    for (const file of list) {
+        const ext = fileExt(file.name);
+        const limit = ext === 'eml' ? 25 : 10;
+        if (!ACCEPT_EXTS.includes(ext) || file.size > limit * 1024 * 1024) {
+            rejected.push(file.name + (ACCEPT_EXTS.includes(ext) ? ` exceeds ${limit} MiB` : ' is unsupported'));
+            continue;
+        }
+        fileQueue.push({file, name: file.name, size: file.size, status: 'queued'});
     }
+    if (rejected.length) toast(rejected.join(' · '), {type:'error'});
+    queuePages.fileQueue = 1;
     renderFileQueue();
-    syncExtractButtons();
-    const rejected = list.filter(f => !ACCEPT_EXTS.includes(fileExt(f.name))).length;
-    if (rejected) toast(`${rejected} file${rejected > 1 ? 's' : ''} skipped — unsupported type.`, { type: 'error' });
 }
 
 function providerPauseMessage(pause) {
@@ -714,251 +696,296 @@ function providerPauseMessage(pause) {
 }
 
 async function loadExtractionMode() {
+    refreshQueues();
+    loadOverview();
     const info = document.getElementById('extractModeInfo');
     try {
         const { mode, pause } = await api('/api/settings/mode');
         const labels = {
             local_only: 'Local only. Files are processed on this computer.',
-            ai_enrichment: 'AI enrichment uses your configured providers for sender details.',
-            structured_ai: 'Full-message AI sends message text and recipient headers, including Cc and Bcc, to your configured providers.',
+            ai_enrichment: 'AI enrichment sends document rows and sender details to your configured providers.',
+            structured_ai: 'Full-message AI sends document rows, message text and recipient headers, including Cc and Bcc, to your configured providers.',
         };
         info.textContent = labels[mode] || 'Check your extraction mode in Settings.';
-        if (pause && !fileQueue.some(q => q.status === 'paused')) info.textContent += ' ' + providerPauseMessage(pause);
+        info.textContent += ' Valid contacts are saved automatically. Matches fill empty fields only.';
+        if (pause && !upload.pause) info.textContent += ' ' + providerPauseMessage(pause);
     } catch {
         info.textContent = 'Could not load the current mode. Check Settings before importing.';
     }
 }
 
-function syncExtractButtons() {
-    const btn = document.getElementById('extractBtn');
-    if (btn) btn.disabled = !fileQueue.some(q => q.status === 'queued');
-    const summary = document.getElementById('queueSummary');
-    if (summary) {
-        const n = fileQueue.length;
-        const bytes = fileQueue.reduce((a, q) => a + (q.file.size || 0), 0);
-        summary.textContent = n ? `${n} file${n > 1 ? 's' : ''} · ${fmtBytes(bytes)}` : '';
-    }
+function uploadPending() {
+    return ['running', 'paused', 'uploading'].includes(upload.state) || upload.failed > 0;
 }
 
-function renderFileQueue() {
-    const retry = document.getElementById('retryFailed');
-    if (retry) {
-        const paused = fileQueue.some(q => q.status === 'paused');
-        const failed = fileQueue.some(q => q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name)));
-        retry.hidden = fileQueue.some(q => q.status === 'processing') || !(paused || failed);
-        retry.textContent = paused ? 'Resume extraction' : 'Retry failed files';
-    }
-    const el = document.getElementById('fileQueue');
-    if (!el) return;
-    if (!fileQueue.length) {
-        el.innerHTML = '';
-        document.getElementById('progress').hidden = true;
-        document.getElementById('extractResults').replaceChildren();
-        syncExtractButtons();
-        return;
-    }
-    el.innerHTML = fileQueue.map((q, i) => {
-        const statusBadge = badgeFor('file', q.status);
+function renderQueueRows(id, files, allowRemove = false, allowRetry = false) {
+    const size = 30;
+    const local = files === fileQueue;
+    const remote = id === 'scanQueue' ? scan : upload;
+    const total = local ? files.length : remote.received || 0;
+    const page = local ? Math.min(queuePages[id], Math.max(1, Math.ceil(total / size))) : remote.page || 1;
+    const first = (page - 1) * size;
+    const visible = local ? files.slice(first, first + size) : files;
+    const html = visible.map((item, pos) => {
+        const index = first + pos;
         const actions = [];
-        if (q.status === 'failed' && ACCEPT_EXTS.includes(fileExt(q.file.name))) {
-            actions.push(`<button type="button" class="row-btn" title="Retry" aria-label="Retry ${esc(q.file.name)}" onclick="retryFile(${i})"><svg class="icon" aria-hidden="true"><use href="#i-rotate"/></svg></button>`);
+        if (allowRetry && item.status === 'failed') {
+            actions.push(`<button type="button" class="row-btn" title="Retry" aria-label="Retry ${esc(item.name)}" onclick="retryFailedFiles(${index})"><svg class="icon"><use href="#i-rotate"/></svg></button>`);
         }
-        actions.push(`<button type="button" class="row-btn danger" title="Remove" aria-label="Remove ${esc(q.file.name)}" onclick="removeFromQueue(${i})"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>`);
-        return `<div class="queue-item is-${q.status}" data-idx="${i}">
-            <svg class="icon q-ic" aria-hidden="true"><use href="#${fileIcon(q.file.name)}"/></svg>
-            <span class="q-name" title="${esc(q.file.name)}">${esc(q.file.name)}</span>
-            <span class="q-size">${fmtBytes(q.file.size)}</span>
-            ${statusBadge}
+        if (allowRemove) {
+            actions.push(`<button type="button" class="row-btn danger" title="Remove" aria-label="Remove ${esc(item.name)}" onclick="removeFromQueue(${index})"><svg class="icon"><use href="#i-x"/></svg></button>`);
+        }
+        return `<div class="queue-item is-${item.status}" data-idx="${index}">
+            <svg class="icon q-ic" aria-hidden="true"><use href="#${fileIcon(item.name)}"/></svg>
+            <span class="q-name" title="${esc(item.name)}">${esc(item.name)}</span>
+            <span class="q-size">${item.size == null ? '' : fmtBytes(item.size)}</span>
+            ${badgeFor('file', item.status)}
             <span class="q-actions">${actions.join('')}</span>
-            ${q.status === 'processing' || (q.status === 'done' && q.progress < 100) ? `<span class="q-progress"><span class="q-progress-fill" style="width:${q.progress || 0}%"></span></span>` : ''}
-            ${q.contactsFound != null && q.status === 'done' ? `<span class="q-error" style="color:var(--text-secondary)">${fmtInt(q.contactsFound)} contacts found</span>` : ''}
-            ${q.error ? `<span class="q-error">${esc(q.error)}</span>` : ''}
+            ${item.status === 'done' ? `<span class="q-detail">${fmtInt(item.found)} found · ${importSummary(item)}</span>` : ''}
+            ${item.error ? `<span class="q-error">${esc(item.error)}</span>` : ''}
+            ${item.warnings?.length ? `<span class="q-detail">${esc(item.warnings.join(' · '))}</span>` : ''}
         </div>`;
     }).join('');
-    syncExtractButtons();
-}
-
-function removeFromQueue(i) {
-    const removed = fileQueue[i];
-    fileQueue.splice(i, 1);
-    renderFileQueue();
-    if (removed) {
-        toast(`${removed.file.name} removed from queue`, {
-            type: 'info', timeout: 5000,
-            actions: [{ label: 'Undo', onClick: () => { fileQueue.splice(Math.min(i, fileQueue.length), 0, removed); renderFileQueue(); } }],
-        });
-    }
-}
-
-function clearQueue() {
-    if (!fileQueue.length) return;
-    const prev = fileQueue;
-    fileQueue = [];
-    renderFileQueue();
-    toast('Queue cleared', {
-        type: 'info', timeout: 5000,
-        actions: [{ label: 'Undo', onClick: () => { fileQueue = prev; renderFileQueue(); } }],
+    const host = $('#' + id);
+    host.innerHTML = html;
+    renderPagination(id + 'Pages', total, page, size, p => {
+        queuePages[id] = p;
+        if (local) renderFileQueue(); else refreshQueues();
     });
 }
 
-function retryFile(i) {
-    return startExtraction('failed', fileQueue[i]);
+function queueSummary(queue) {
+    const {completed: done = 0, failed = 0, current, counts} = queue;
+    const waiting = (queue.received || 0) - done - failed - (current ? 1 : 0);
+    const label = `${done} done · ${failed} failed · ${waiting} waiting`;
+    return {done, failed, counts, label, current};
 }
 
-async function uploadBatches(queue, onBatch) {
-    const mib = 1024 * 1024;
-    const report = { results: [], counts: { new: 0, merged: 0, skipped: 0, error: 0 } };
-    let batch = [], bytes = 0;
-    async function flush() {
-        if (!batch.length) return;
-        const fd = new FormData();
-        batch.forEach(q => fd.append('files', q.file));
-        let rows;
-        try {
-            const response = await apiFormData('/api/intake', fd);
-            report.pause = response.pause;
-            rows = batch.map((q, i) => response.results?.[i] ||
-                { file: q.file.name, status: 'ERROR', error: 'No result returned for this file' });
-            for (const key of Object.keys(report.counts)) report.counts[key] += response.counts?.[key] || 0;
-        } catch (error) {
-            rows = batch.map(q => ({ file: q.file.name, status: 'ERROR', error: error.message }));
-            report.counts.error += batch.length;
-        }
-        report.results.push(...rows);
-        onBatch(report.results.length - (report.pause?.waiting || 0));
-        batch = [];
-        bytes = 0;
+function renderFileQueue() {
+    const selected = fileQueue.length > 0;
+    const files = selected ? fileQueue : upload.files;
+    const busy = queueBusy || upload.state === 'running';
+    const pending = uploadPending();
+    $('#extractBtn').disabled = !queueReady || !selected || busy || pending;
+    $('#clearQueue').disabled = !queueReady || busy || !files.length;
+    $('#dropZone').classList.toggle('is-disabled', busy || pending || !queueReady);
+    $('#fileInput').disabled = $('#dropZone button').disabled = busy || pending || !queueReady;
+    const retry = $('#retryFailed');
+    retry.hidden = busy || !pending || !queueReady;
+    retry.textContent = upload.state === 'uploading' ? 'Process received files'
+        : upload.state === 'paused' ? 'Resume extraction' : 'Retry failed files';
+    const total = selected ? files.length : upload.received || 0;
+    const bytes = selected ? files.reduce((n, f) => n + f.size, 0) : upload.bytes;
+    $('#queueSummary').textContent = total
+        ? `${fmtInt(total)} file${total === 1 ? '' : 's'} · ${fmtBytes(bytes)}` : '';
+    renderQueueRows('fileQueue', files, selected && !busy, !selected && !busy);
+    const status = $('#uploadStatus');
+    const results = $('#extractResults');
+    status.textContent = '';
+    $('#progress').hidden = !files.length || (selected && !queueBusy);
+    if (!files.length || (selected && !queueBusy)) {
+        results.replaceChildren();
+        return;
     }
-    for (const q of queue) {
-        const limit = (fileExt(q.file.name) === 'eml' ? 25 : 10) * mib;
-        if (q.file.size > limit) {
-            await flush();
-            if (report.pause) break;
-            report.results.push({ file: q.file.name, status: 'ERROR', error: `File exceeds ${limit / mib} MiB` });
-            report.counts.error++;
-            onBatch(report.results.length);
-            continue;
-        }
-        if (batch.length === 50 || bytes + q.file.size > 100 * mib) await flush();
-        if (report.pause) break;
-        batch.push(q);
-        bytes += q.file.size;
+    const {done, failed, counts, label, current} = queueSummary(upload);
+    const received = files.filter(f => f.status === 'received').length;
+    const partial = !selected && upload.state === 'uploading';
+    const completed = selected ? received : partial ? upload.received : done + failed;
+    const denominator = partial ? upload.total : total;
+    const percent = Math.floor(completed / denominator * 100);
+    $('#progressFill').style.width = percent + '%';
+    $('#progress [role="progressbar"]').setAttribute('aria-valuenow', String(percent));
+    $('#progressText').textContent = `${completed}/${denominator}`;
+    if (selected) {
+        results.replaceChildren();
+        status.textContent = `Transferring files to CRM Local. ${received} received. Keep this tab open until the transfer finishes.`;
+        return;
     }
-    await flush();
-    if (report.pause) {
-        for (const q of queue.slice(report.results.length)) {
-            report.results.push({ file: q.file.name, status: 'PAUSED' });
-        }
+    let message = label;
+    if (upload.state === 'running') {
+        message += current ? ` · Processing ${current}` : ' · Starting extraction…';
+        message += '. You can close this tab while CRM Local is running.';
+    } else if (upload.state === 'uploading') {
+        message = `Transfer interrupted. ${total} of ${upload.total} files received. Process these first, then select the remaining files.`;
+    } else if (upload.state === 'paused') {
+        message += '. ' + (upload.pause ? providerPauseMessage(upload.pause) : upload.error || 'Extraction interrupted.');
+        message += ' Resume uses your current extraction settings.';
+    } else if (failed) {
+        message += '. Retry failed files or clear the queue to select new files.';
     }
-    return report;
+    status.textContent = message;
+    results.innerHTML = `<div class="result-summary">${importSummary(counts)}</div>` +
+        (done ? `<div><button type="button" class="btn-link" onclick="showView('contacts')">View contacts →</button></div>` : '');
 }
 
-function retryFailedFiles() {
-    return startExtraction('failed');
+function renderScan() {
+    $('#scanPanel').hidden = scan.state === 'empty';
+    $('#scanFolders').disabled = scan.state === 'running';
+    $('#scanFolders').textContent = scan.state === 'running' ? 'Scanning folders…'
+        : scan.state === 'paused' ? 'Resume folder scan' : 'Scan saved folders';
+    const {label, current, counts} = queueSummary(scan);
+    $('#scanCounts').textContent = scan.files.length ? label : '';
+    $('#scanStatus').textContent = scan.error || (scan.state === 'paused'
+        ? 'Scan paused. Check your providers in Settings, then resume.'
+        : current ? `Processing ${current} · ${importSummary(counts)}`
+        : scan.state === 'running' ? 'Checking folders…'
+        : scan.files.length ? importSummary(counts) : 'No new files found.');
+    renderQueueRows('scanQueue', scan.files);
 }
 
-async function scanSavedFolders(button) {
-    button.disabled = true;
-    button.textContent = 'Scanning folders…';
+async function refreshQueues() {
+    clearTimeout(queueTimer);
+    if (queueBusy) return;
+    const version = ++queueVersion;
+    let delay = 2000;
     try {
-        const result = await api('/api/scan', { method: 'POST' });
-        if (!result.ok) throw new Error(result.error);
-        const stats = result.stats;
-        let status = '';
-        if (result.paused) {
-            const { pause } = await api('/api/settings/mode');
-            status = ' ' + (pause ? providerPauseMessage(pause) : 'Check the AI providers in Settings.') +
-                ' Run the scan again to resume.';
+        const [next, folders] = await Promise.all([api('/api/queue?page=' + queuePages.fileQueue),
+            api('/api/scan/progress?page=' + queuePages.scanQueue)]);
+        if (version !== queueVersion) return;
+        const finished = (upload.state === 'running' && next.state !== 'running') ||
+                         (scan.state === 'running' && folders.state !== 'running');
+        const updateFiles = !queueReady || JSON.stringify(upload) !== JSON.stringify(next);
+        const updateScan = !queueReady || JSON.stringify(scan) !== JSON.stringify(folders);
+        queueReady = true;
+        upload = next;
+        scan = folders;
+        if (uploadPending() || (upload.token && fileQueue.some(q => q.status !== 'queued'))) {
+            fileQueue = [];
+        } else if (!upload.token && fileQueue.length) {
+            fileQueue.forEach(q => { q.status = 'queued'; });
         }
-        toast(`${fmtInt(stats.files)} files processed, ${fmtInt(stats.errors)} failed.${status}`, {
-            type: stats.errors ? 'error' : 'success',
-        });
+        if (updateFiles) renderFileQueue();
+        if (updateScan) renderScan();
+        const overview = $('#overviewExtraction');
+        const reports = [];
+        if (upload.state !== 'empty') {
+            const action = next.state === 'paused' ? 'Paused' : next.state === 'uploading' ? 'Transfer interrupted'
+                : next.state === 'running' ? 'Extracting' : 'Last upload';
+            reports.push(`${action} · ${next.completed} of ${next.total} done · ${next.failed} failed`);
+        }
+        if (scan.state === 'running' || scan.state === 'paused') {
+            reports.push(`Folder scan · ${queueSummary(scan).label}`);
+        }
+        overview.hidden = !reports.length;
+        $('#overviewProgress').textContent = reports.join('  /  ');
+        if (finished) loadOverview();
+        hideBanner('queueNotice');
+        delay = upload.state === 'running' || scan.state === 'running' ? 600 : 5000;
+    } catch {
+        if (version !== queueVersion) return;
+        queueReady = false;
+        renderFileQueue();
+        showBanner('queueNotice', 'error', 'Connection interrupted', 'Reconnecting to CRM Local. Saved results will be restored.');
+    } finally {
+        if (version === queueVersion && (S.currentView === 'extract' || S.currentView === 'overview')) {
+            queueTimer = setTimeout(refreshQueues, delay);
+        }
+    }
+}
+
+async function queueAction(action) {
+    if (queueBusy || !queueReady) return;
+    queueBusy = true;
+    queueVersion++;
+    renderFileQueue();
+    try {
+        await action();
+    } catch (error) {
+        toast(error.message, {type:'error'});
+    } finally {
+        queueBusy = false;
+        queueReady = false;
+        await refreshQueues();
+    }
+}
+
+function removeFromQueue(index) {
+    if (queueBusy) return;
+    fileQueue.splice(index, 1);
+    renderFileQueue();
+}
+
+async function clearQueue() {
+    if (queueBusy || upload.state === 'running') return;
+    if (uploadPending() && !await confirmDialog({
+        title: 'Clear unfinished files?', confirmLabel: 'Clear queue',
+        message: 'Temporary upload copies will be removed. Your original files and saved contacts are kept.',
+    })) return;
+    await queueAction(async () => {
+        if (upload.token) await api('/api/queue/' + upload.token, {method:'DELETE'});
+        fileQueue = [];
+    });
+}
+
+async function retryFailedFiles(index) {
+    const suffix = Number.isInteger(index) ? '?index=' + index : '';
+    await queueAction(() => api('/api/queue/' + upload.token + '/resume' + suffix, {method:'POST'}));
+}
+
+async function startExtraction() {
+    if (!fileQueue.length || uploadPending()) return;
+    await queueAction(async () => {
+        if (upload.token) await api('/api/queue/' + upload.token, {method:'DELETE'});
+        let token = '', offset = 0;
+        while (offset < fileQueue.length) {
+            const batch = [];
+            let bytes = 0;
+            for (const q of fileQueue.slice(offset, offset + 50)) {
+                if (bytes + q.size > 100 * 1024 * 1024) break;
+                batch.push(q);
+                bytes += q.size;
+                q.status = 'uploading';
+            }
+            renderFileQueue();
+            const fd = new FormData();
+            fd.append('policy', 'automatic');
+            fd.append('offset', String(offset));
+            fd.append('total', String(fileQueue.length));
+            if (token) fd.append('token', token);
+            batch.forEach(q => fd.append('files', q.file));
+            const ack = await apiFormData('/api/queue', fd);
+            offset = ack.received;
+            token = ack.token;
+            batch.forEach(q => { q.status = 'received'; });
+        }
+        fileQueue = [];
+    });
+}
+
+function importSummary(counts) {
+    const companies = counts.companies ? ` · ${fmtInt(counts.companies)} standalone companies` : '';
+    return `${fmtInt(counts.new)} new · ${fmtInt(counts.merged)} matched${companies} · ${fmtInt(counts.skipped)} skipped`;
+}
+
+async function importPrevious(button) {
+    const confirmed = await confirmDialog({
+        title: 'Import previous results?',
+        message: 'Save valid contacts from earlier extractions. Matches fill only empty fields. Conflicts and dismissed records are excluded.',
+        confirmLabel: 'Import contacts', danger: false,
+    });
+    if (!confirmed) return;
+    button.disabled = true;
+    try {
+        const counts = await api('/api/intake/previous', { method: 'POST' });
+        $('#extractResults').textContent = importSummary(counts);
         loadOverview();
     } catch (error) {
-        toast(error.message, { type: 'error' });
+        toast('Could not import previous results. ' + error.message, { type: 'error' });
     } finally {
-        button.textContent = 'Scan saved folders';
         button.disabled = false;
     }
 }
 
-async function startExtraction(status = 'queued', single = null) {
-    if (fileQueue.some(q => q.status === 'processing')) return;
-    const valid = fileQueue.filter(q => (!single || q === single) &&
-        (q.status === status || (status === 'failed' && q.status === 'paused')) &&
-        ACCEPT_EXTS.includes(fileExt(q.file.name)));
-    if (!valid.length) return;
-    const btn = document.getElementById('extractBtn');
-    const progress = document.getElementById('progress');
-    const fill = document.getElementById('progressFill');
-    const progressbar = progress.querySelector('[role="progressbar"]');
-    const text = document.getElementById('progressText');
-    const results = document.getElementById('extractResults');
-    const dz = document.getElementById('dropZone');
-    btn.disabled = true;
-    if (dz) dz.classList.add('is-disabled');
-    results.innerHTML = '';
-    progress.hidden = false;
-    fill.style.width = '0%';
-    text.textContent = `0/${valid.length}`;
-    if (progressbar) progressbar.setAttribute('aria-valuenow', '0');
-    valid.forEach(q => { q.status = 'processing'; q.error = ''; q.progress = 0; });
-    renderFileQueue();
-
+async function scanSavedFolders() {
+    $('#scanFolders').disabled = true;
     try {
-        const resp = await uploadBatches(valid, done => {
-            const percent = Math.round(done / valid.length * 100);
-            fill.style.width = percent + '%';
-            progressbar.setAttribute('aria-valuenow', String(percent));
-            text.textContent = `${done}/${valid.length}`;
-        });
-
-        const respResults = (resp && resp.results) || [];
-        let okCount = 0, failCount = 0;
-        valid.forEach((q, idx) => {
-            const r = respResults[idx] || {};
-            if (r.status === 'PAUSED') {
-                q.status = 'paused';
-                return;
-            }
-            const ok = isOkStatus(r.status);
-            q.status = ok ? 'done' : 'failed';
-            q.error = r.error || (ok ? (r.warnings || []).join(' · ') : r.status || 'Extraction failed');
-            q.contactsFound = r.contacts_found != null ? r.contacts_found : null;
-            q.progress = 100;
-            if (ok) okCount++; else failCount++;
-        });
-
-        const waiting = valid.length - okCount - failCount;
-        const notice = resp.pause ? `<div class="result-summary" role="status">
-            <strong>Extraction paused. ${fmtInt(waiting)} file${waiting === 1 ? '' : 's'} waiting.</strong>
-            ${esc(providerPauseMessage(resp.pause))} Keep this tab open and choose Resume extraction when ready.
-            </div>` : '';
-        results.innerHTML = notice +
-            respResults.filter(r => r.status !== 'PAUSED').map(r => {
-                const ok = isOkStatus(r.status);
-                return `<div class="result-item ${ok ? 'success' : 'error'}">
-                    <svg class="icon" aria-hidden="true"><use href="#${ok ? 'i-check-circle' : 'i-x-circle'}"/></svg>
-                    <span><strong>${esc(r.file || '')}</strong>: ${esc(r.status || '')} (${fmtInt(r.contacts_found || 0)} contacts)${esc([r.error, ...(r.warnings || [])].filter(Boolean).map(message => ' — ' + message).join(''))}</span>
-                </div>`;
-            }).join('') +
-            (!resp.pause && resp.counts ? `<div class="result-summary">New: ${fmtInt(resp.counts.new)} · Merged: ${fmtInt(resp.counts.merged)} · Skipped: ${fmtInt(resp.counts.skipped)} · Errors: ${fmtInt(resp.counts.error)}</div>` : '') +
-            (okCount ? `<div class="actions"><button type="button" class="btn-link" onclick="showView('staged')">Review staged contacts →</button></div>` : '');
-
-        if (!resp.pause) toast(`${okCount} file${okCount === 1 ? '' : 's'} extracted${failCount ? `, ${failCount} failed` : ''}`, { type: failCount ? 'error' : 'success' });
-        renderFileQueue();
-        loadOverview();
-    } catch (e) {
-        valid.forEach(q => { q.status = 'failed'; q.error = e.message; });
-        results.innerHTML = `<div class="result-item error">
-            <svg class="icon" aria-hidden="true"><use href="#i-x-circle"/></svg>
-            <span><strong>Extraction failed.</strong> ${esc(e.message)} — check that the local service is running, then try again.</span>
-        </div>`;
-        renderFileQueue();
+        await api('/api/scan?policy=automatic&background=true', {method:'POST'});
+        queuePages.scanQueue = 1;
+    } catch (error) {
+        toast(error.message, {type:'error'});
     } finally {
-        btn.disabled = false;
-        if (dz) dz.classList.remove('is-disabled');
-        syncExtractButtons();
+        $('#scanFolders').disabled = false;
+        await refreshQueues();
     }
 }
 
@@ -1222,21 +1249,27 @@ function exportSelectedContacts() {
     exportRowsCSV(rows, 'contacts-selection.csv', 'selected contacts');
 }
 
-// ── Drawer (contact / staged detail) ─────────────────────────────────────────
+// ── Drawer (contacts and emails) ─────────────────────────────────────────
 
 let drawerOnClose = null;
 let drawerOpener = null;
+let drawerCloseTimer;
+let drawerRequest = 0;
 
 function openDrawer(html, opts) {
     opts = opts || {};
     const drawer = document.getElementById('drawer');
     if (!drawer) return;
-    drawerOpener = document.activeElement;
+    clearTimeout(drawerCloseTimer);
+    drawer.classList.remove('is-closing');
+    if (!drawer.contains(document.activeElement)) drawerOpener = document.activeElement;
+    drawerRequest++;
     drawerOnClose = opts.onClose || null;
     document.getElementById('drawerTitle').textContent = opts.title || 'Details';
     document.getElementById('drawerSub').textContent = opts.sub || '';
     document.getElementById('drawerBody').innerHTML = html;
     drawer.hidden = false;
+    $('#drawerBody').scrollTop = 0;
     requestAnimationFrame(() => requestAnimationFrame(() => drawer.classList.add('is-open')));
     const closeBtn = drawer.querySelector('[data-close-drawer].btn-icon');
     if (closeBtn) closeBtn.focus();
@@ -1244,7 +1277,8 @@ function openDrawer(html, opts) {
 
 function closeDrawer() {
     const drawer = document.getElementById('drawer');
-    if (!drawer || drawer.hidden) return;
+    drawerRequest++;
+    if (!drawer || drawer.hidden || drawer.classList.contains('is-closing')) return;
     drawer.classList.remove('is-open');
     drawer.classList.add('is-closing');
     const finish = () => {
@@ -1255,7 +1289,7 @@ function closeDrawer() {
         if (drawerOpener && typeof drawerOpener.focus === 'function') drawerOpener.focus();
         drawerOpener = null;
     };
-    setTimeout(finish, REDUCED.matches ? 0 : 240);
+    drawerCloseTimer = setTimeout(finish, REDUCED.matches ? 0 : 240);
 }
 
 const ADDITIONAL_CONTACT_FIELDS = [
@@ -1272,7 +1306,7 @@ function contactDetailsHTML(fields, values) {
 function emailSourcesHTML(sources) {
     if (!sources?.length) return '';
     const fields = [
-        ['staged_contact_id', 'Staged contact ID'], ['source_email_id', 'Source email ID'],
+        ['source_email_id', 'Source email ID'],
         ['source_file', 'Source file'], ['dedup_status', 'Dedup status'],
         ['pushed_to_crm', 'Pushed to CRM'], ['created_at', 'Created'],
         ['email_role', 'Role in email'],
@@ -1300,8 +1334,8 @@ function contactFormFields(c) {
 function provenanceHTML(obj) {
     const fields = [
         ['Source file', obj.source_file || obj.source],
-        ['Sheet', obj.sheet],
-        ['Row', obj.row_number],
+        ['Sheet', obj.source_sheet],
+        ['Row', obj.source_row],
         ['Extracted at', obj.extracted_at],
         ['Created', obj.created_at],
         ['Confidence', obj.confidence],
@@ -1312,10 +1346,9 @@ function provenanceHTML(obj) {
     </dl></div>`;
 }
 
-function emlEvidenceHTML(c) {
-    if (c.source_type !== 'eml') return '';
+function sourceEvidenceHTML(c) {
     let proof;
-    try { proof = JSON.parse(c.field_evidence || '{}'); } catch { return ''; }
+    try { proof = JSON.parse(c.field_origin || '{}'); } catch { return ''; }
     const labels = [['name', 'Name'], ['email_primary', 'Email'], ['phone_primary', 'Phone'],
         ['company', 'Company'], ...ADDITIONAL_CONTACT_FIELDS];
     const rows = labels.filter(([key]) => proof?.[key]?.excerpt).map(([key, label]) => {
@@ -1326,7 +1359,7 @@ function emlEvidenceHTML(c) {
     if (proof?.extraction_mode === 'structured_ai') {
         rows.unshift('<dt>Extraction</dt><dd>Full-message AI with local mailbox checks</dd>');
     }
-    const roles = [...new Set((proof?.mailboxes || []).map(box => box.role))];
+    const roles = Array.isArray(proof?.mailboxes) ? [...new Set(proof.mailboxes.map(box => box?.role))] : [];
     if (roles.length) rows.unshift(`<dt>Role in email</dt><dd>${esc(roles.join(', '))}</dd>`);
     if (Array.isArray(proof?.additional_emails) && proof.additional_emails.length) {
         rows.push(`<dt>Other emails from source</dt><dd>${esc(proof.additional_emails.join(', '))}</dd>`);
@@ -1341,6 +1374,7 @@ function contactCompleteness(c) {
 }
 
 async function viewContactProfile(id) {
+    const request = ++drawerRequest;
     let c;
     try {
         c = await api('/api/contacts/' + id);
@@ -1348,6 +1382,7 @@ async function viewContactProfile(id) {
         toast('Could not load contact: ' + error.message, { type: 'error' });
         return;
     }
+    if (request !== drawerRequest) return;
     const comp = contactCompleteness(c);
     const html = `
         <div class="dsec">
@@ -1366,61 +1401,54 @@ async function viewContactProfile(id) {
             ${contactDetailsHTML(ADDITIONAL_CONTACT_FIELDS, c)}
         </dl></div>
         ${provenanceHTML(c)}
+        ${sourceEvidenceHTML(c)}
         ${emailSourcesHTML(c.email_sources)}
         <div class="drawer-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeDrawer(); editContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg>Edit</button>
+            <button type="button" class="btn btn-secondary btn-sm" onclick="editContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg>Edit</button>
             <button type="button" class="btn btn-danger btn-sm" onclick="closeDrawer(); deleteContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-trash"/></svg>Delete</button>
         </div>`;
     openDrawer(html, { title: 'Contact profile', sub: 'All data stays on this machine' });
 }
 
-// One drawer edit form; the contacts and staged review save to different
-// tables with different email-field vocabularies, everything else is shared.
-function openEditDrawer({ title, sub, c, emailField, url, onSaved, savedToast }) {
-    const html = `
+async function editContact(id) {
+    const request = ++drawerRequest;
+    let c;
+    try { c = await api('/api/contacts/' + id); }
+    catch (error) { toast(error.message, { type: 'error' }); return; }
+    if (request !== drawerRequest) return;
+    openDrawer(`
         <form class="drawer-form" id="drawerEditForm">
             ${contactFormFields(c)}
             <div class="drawer-actions">
                 <button type="button" class="btn btn-secondary btn-sm" onclick="closeDrawer()">Cancel</button>
                 <button type="submit" class="btn btn-primary btn-sm">Save changes</button>
             </div>
-        </form>`;
-    openDrawer(html, { title, sub });
-    $('#drawerEditForm').addEventListener('submit', async (e) => {
+        </form>`, { title: 'Edit contact', sub: 'Changes are saved to your local database' });
+    const form = $('#drawerEditForm');
+    $('#dF-name', form).focus();
+    form.addEventListener('submit', async (e) => {
         e.preventDefault();
-        const fields = {
-            name: $('#dF-name').value,
-            [emailField]: $('#dF-email').value,
-            phone_primary: $('#dF-phone').value,
-            company: $('#dF-company').value,
-            ...Object.fromEntries(ADDITIONAL_CONTACT_FIELDS.map(([key]) => [key, $('#dF-' + key).value])),
-        };
+        const save = $('button[type="submit"]', form);
+        if (save.disabled) return;
+        const fields = {};
+        const inputs = { name: 'name', email_primary: 'email', phone_primary: 'phone', company: 'company' };
+        for (const [key] of ADDITIONAL_CONTACT_FIELDS) inputs[key] = key;
+        for (const [key, input] of Object.entries(inputs)) {
+            const control = $('#dF-' + input, form);
+            if (control.value !== control.defaultValue) fields[key] = control.value.trim() || null;
+        }
+        if (!Object.keys(fields).length) { closeDrawer(); return; }
+        save.disabled = true;
         try {
-            await api(url, {
-                method: 'PATCH',
-                headers: { 'Content-Type': 'application/json' },
-                body: JSON.stringify({ fields: fields }),
-            });
-            closeDrawer();
-            toast(savedToast, { type: 'success' });
-            onSaved();
+            await api('/api/contacts/' + id, { method: 'PATCH', body: JSON.stringify({ fields }) });
+            if (form.isConnected) closeDrawer();
+            toast('Contact updated', { type: 'success' });
+            loadContacts();
+            loadOverview();
         } catch (err) {
+            save.disabled = false;
             toast('Could not save changes: ' + err.message, { type: 'error' });
         }
-    });
-}
-
-async function editContact(id) {
-    let c;
-    try { c = await api('/api/contacts/' + id); }
-    catch (error) { toast(error.message, { type: 'error' }); return; }
-    openEditDrawer({
-        title: 'Edit contact',
-        sub: 'Changes are saved to your local database',
-        c, emailField: 'email_primary',
-        url: '/api/contacts/' + id,
-        onSaved: () => loadContacts(),
-        savedToast: 'Contact updated',
     });
 }
 
@@ -1483,7 +1511,7 @@ async function viewEmail(id) {
              ${esc([c.name && c.email, c.company, c.roles.join(', ')].filter(Boolean).join(' · '))}</li>`);
         const html = `<div class="dsec"><dl class="dgrid">${contactDetailsHTML(envelope, email)}</dl></div>
             <div class="dsec"><h3>Related contacts (${contacts.length})</h3>
-            ${contacts.length ? '<ul class="email-participants">' + contacts.join('') + '</ul>' : 'No staged contacts'}</div>
+            ${contacts.length ? '<ul class="email-participants">' + contacts.join('') + '</ul>' : 'No contacts found'}</div>
             <div class="dsec"><h3>Message</h3><p class="email-message">${esc(email.body_text || 'No message text')}</p></div>`;
         openDrawer(html, { title: email.subject || '(no subject)', sub: email.file_name });
     } catch (error) {
@@ -1495,16 +1523,17 @@ async function recoverRecipients() {
     const button = document.getElementById('recoverRecipients');
     if (button.disabled) return;
     button.disabled = true;
-    let afterId = 0, added = 0;
+    let afterId = 0;
+    const counts = { new: 0, merged: 0, skipped: 0 };
     try {
         let batch;
         do {
             button.textContent = 'Recovering…';
-            batch = await api('/api/emails/recover-recipients?after_id=' + afterId, { method: 'POST' });
-            added += batch.staged;
+            batch = await api('/api/emails/recover-recipients?automatic=true&after_id=' + afterId, { method: 'POST' });
+            for (const key of Object.keys(counts)) counts[key] += batch[key];
             afterId = batch.after_id;
         } while (batch.has_more);
-        toast(added ? `${fmtInt(added)} missing recipient${added === 1 ? '' : 's'} added to Staged review`
+        toast(counts.new || counts.merged || counts.skipped ? importSummary(counts)
             : 'All saved recipients are already accounted for', { type: 'success' });
         loadEmails();
         loadOverview();
@@ -1569,7 +1598,7 @@ function renderCustomerProfiles() {
         el.innerHTML = `<div class="card">${emptyStateHTML({
             icon: 'i-contact',
             title: q ? 'No profiles match' : 'No customer profiles yet',
-            hint: q ? 'Try a different filter.' : 'Profiles are built from your approved contacts.',
+            hint: q ? 'Try a different filter.' : 'Profiles are built from your saved contacts.',
             ctaLabel: q ? null : 'Go to Contacts',
             ctaFn: "showView('contacts')",
         })}</div>`;
@@ -1595,51 +1624,11 @@ function renderCustomerProfiles() {
     }).join('');
 }
 
-// ── Staged contacts workflow ─────────────────────────────────────────────────
-
-async function loadStagedContacts(page) {
-    const target = page || S.stagedReviewPage || 1;
-    S.stagedReviewPage = target;
-    skeletonRows('stagedContactsBody', 10);
-    try {
-        const data = await api(`/api/staged-contacts?page=${target}&size=${S.stagedPageSize || 20}`);
-        stagedContactsCache = data.rows || [];
-        S.stagedTotal = data.total != null ? Number(data.total) : stagedContactsCache.length;
-        renderStagedContactsTable(stagedContactsCache, S.stagedTotal, data.page || target, data.pageSize || S.stagedPageSize || 20, (p) => {
-            S.stagedReviewPage = p;
-            loadStagedContacts(p);
-        });
-    } catch (e) {
-        document.getElementById('stagedContactsBody').innerHTML = tableErrorRow(10, 'Staged contacts unavailable', e.message);
-    }
-}
-
-function rowIdx() { return stagedCursor < 0 ? 0 : stagedCursor; }
-
-// One badge factory for every status vocabulary in the app. Each family is
-// a small lookup; anything unmapped falls back to the neutral default.
 const BADGES = {
-    review: {
-        NEW: ['badge-neutral', null, 'New'],
-        NEEDS_REVIEW: ['badge-warning', null, 'Needs review'],
-        READY: ['badge-info', null, 'Ready'],
-        APPROVED: ['badge-success', 'i-check', 'Approved'],
-        REJECTED: ['badge-error', 'i-x', 'Rejected'],
-        DISMISSED: ['badge-neutral', null, 'Dismissed'],
-    },
-    dedup: {
-        UNIQUE: ['badge-success', null, 'Unique'],
-        EXACT_DUPLICATE: ['badge-error', null, 'Exact duplicate'],
-        PROBABLE_DUPLICATE: ['badge-warning', null, 'Probable duplicate'],
-        CONFLICT: ['badge-error', null, 'Conflict'],
-    },
-    import: {
-        NEW_CONTACT_CREATED: ['badge-success', null, 'New contact'],
-        EXISTING_CONTACT_ENRICHED: ['badge-warning', null, 'Existing contact'],
-        IMPORT_FAILED: ['badge-error', null, 'Import failed'],
-    },
     file: {
         queued: ['badge-neutral', null, 'Queued'],
+        uploading: ['badge-info', null, 'Transferring…'],
+        received: ['badge-neutral', null, 'Received'],
         processing: ['badge-info', null, 'Processing…'],
         paused: ['badge-warning', null, 'Waiting'],
         done: ['badge-success', 'i-check', 'Done'],
@@ -1647,9 +1636,6 @@ const BADGES = {
     },
 };
 const BADGE_DEFAULTS = {
-    review: ['badge-neutral', null, 'New'],
-    dedup: ['badge-neutral', null, 'Not checked'],
-    import: ['badge-neutral', null, 'Not imported'],
     file: ['badge-neutral', null, ''],
 };
 
@@ -1661,218 +1647,6 @@ function badgeFor(kind, value) {
 
 function isOkStatus(s) {
     return String(s || '').toUpperCase() === 'OK';
-}
-
-function stagedBadge(reviewStatus, dedupStatus, importStatus) {
-    return {
-        reviewBadge: badgeFor('review', reviewStatus),
-        dedupBadge: badgeFor('dedup', dedupStatus),
-        importBadge: badgeFor('import', importStatus),
-    };
-}
-
-function visibleStagedRows() {
-    const q = ((document.getElementById('stagedSearch') || {}).value || '').toLowerCase();
-    const f = (document.getElementById('stagedFilter') || {}).value || '';
-    let rows = stagedContactsCache;
-    if (f) rows = rows.filter(r => (r.review_status || 'NEW') === f);
-    if (q) rows = rows.filter(r =>
-        String(r.name || '').toLowerCase().includes(q) ||
-        String(r.email || '').toLowerCase().includes(q) ||
-        String(r.company || '').toLowerCase().includes(q));
-    return rows;
-}
-
-// rebindPagination: false keeps pagination/info intact for in-place row updates
-// (row actions re-render the table without rebinding pagination).
-function renderStagedContactsTable(staged, total, page, pageSize, onPageChange, rebindPagination = true) {
-    const tbody = document.getElementById('stagedContactsBody');
-    if (!tbody) return;
-    const rows = visibleStagedRows();
-    if (!rows.length) {
-        const filtered = staged && staged.length;
-        tbody.innerHTML = `<tr><td colspan="11">${emptyStateHTML({
-            icon: 'i-inbox',
-            title: filtered ? 'Nothing matches these filters' : 'No staged contacts awaiting review',
-            hint: filtered ? 'Adjust the search or status filter.' : 'Newly extracted contacts land here for a quick decision.',
-            ctaLabel: filtered ? null : 'Extract a file',
-            ctaFn: "showView('extract')",
-        })}</td></tr>`;
-        if (rebindPagination) renderStagedPagination(total, page, pageSize, onPageChange);
-        const info = document.getElementById('stagedInfo');
-        if (info) info.textContent = paginationInfo(total || 0, page || 1, pageSize || 20);
-        return;
-    }
-
-    tbody.innerHTML = rows.map((sc, idx) => {
-        const reviewStatus = sc.review_status || 'NEW';
-        const dedupStatus = sc.dedup_status || 'NOT_CHECKED';
-        const importStatus = sc.import_status || 'NOT_IMPORTED';
-        const b = stagedBadge(reviewStatus, dedupStatus, importStatus);
-        const name = sc.company_only ? 'Company only' : sc.name || '(no name)';
-        if (sc.company_only && reviewStatus === 'APPROVED') b.importBadge = 'Company saved';
-        return `<tr data-id="${sc.id}" data-idx="${idx}" class="${idx === stagedCursor ? 'is-kbd-target' : ''}">
-            <td class="c-check"><input type="checkbox" class="row-check" data-id="${sc.id}" aria-label="Select ${esc(name)}"></td>
-            <td class="c-name"><span class="name-cell"><span class="avatar" aria-hidden="true">${esc(initials(name))}</span><span class="cell" title="${esc(name)}">${esc(name)}</span></span></td>
-            <td class="c-email"><span class="cell mono" title="${esc(sc.email || '')}">${esc(sc.email || '—')}</span></td>
-            <td>${esc((sc.email_roles || []).join(', ') || '—')}</td>
-            <td class="c-phone"><span class="cell mono" title="${esc(sc.phone_primary || '')}">${esc(sc.phone_primary || '—')}</span></td>
-            <td class="c-company"><span class="cell" title="${esc(sc.company || '')}">${esc(sc.company || '—')}</span></td>
-            <td class="c-review">${b.reviewBadge}</td>
-            <td class="c-dedup">${b.dedupBadge}</td>
-            <td class="c-import">${b.importBadge}</td>
-            <td class="c-conf td-num">${sc.confidence !== undefined && sc.confidence !== null && sc.confidence !== '' ? esc(sc.confidence) : '—'}</td>
-            <td class="c-actions"><span class="row-actions">
-                <button type="button" class="row-btn" title="Open" aria-label="Open ${esc(name)}" onclick="viewStagedDetail(${sc.id})"><svg class="icon" aria-hidden="true"><use href="#i-eye"/></svg></button>
-                <button type="button" class="row-btn" title="Approve" aria-label="Approve ${esc(name)}" onclick="approveContact(${sc.id})"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg></button>
-                <button type="button" class="row-btn danger" title="Reject" aria-label="Reject ${esc(name)}" onclick="rejectContact(${sc.id})"><svg class="icon" aria-hidden="true"><use href="#i-x"/></svg></button>
-                <button type="button" class="row-btn" title="Dismiss" aria-label="Dismiss ${esc(name)}" onclick="dismissContact(${sc.id})"><svg class="icon" aria-hidden="true"><use href="#i-ban"/></svg></button>
-            </span></td>
-        </tr>`;
-    }).join('');
-
-    if (rebindPagination) renderStagedPagination(total, page, pageSize, onPageChange);
-    const info = document.getElementById('stagedInfo');
-    if (info) info.textContent = paginationInfo(total || 0, page || 1, pageSize || 20);
-    syncStagedBulk();
-}
-
-function renderStagedPagination(total, page, pageSize, onPageChange) {
-    renderPagination('stagedPagination', total, page, pageSize, onPageChange || ((p) => { S.stagedReviewPage = p; loadStagedContacts(p); }));
-}
-
-function filterStaged() {
-    stagedCursor = -1;
-    renderStagedContactsTable(stagedContactsCache, S.stagedTotal, S.stagedReviewPage, S.stagedPageSize, (p) => {
-        S.stagedReviewPage = p;
-        loadStagedContacts(p);
-    });
-}
-
-function syncStagedBulk() {
-    const ids = $$('#stagedContactsBody .row-check:checked');
-    const btn = document.getElementById('stagedBulkApprove');
-    if (btn) btn.disabled = ids.length === 0;
-}
-
-async function bulkApproveStaged() {
-    const ids = $$('#stagedContactsBody .row-check:checked').map(cb => Number(cb.dataset.id));
-    if (!ids.length) return;
-    let ok = 0, failed = ids.length;
-    try {
-        const res = await api('/api/staged-contacts/bulk-action', {
-            method: 'POST',
-            body: JSON.stringify({ staged_ids: ids, action: 'approve' }),
-        });
-        ok = res.approved || 0;
-        failed = res.failed || 0;
-    } catch (e) { failed = ids.length; }
-    toast(`${ok} contact${ok === 1 ? '' : 's'} approved${failed ? `, ${failed} failed` : ''}`, { type: failed ? 'error' : 'success' });
-    loadStagedContacts(S.stagedReviewPage);
-    loadOverview();
-}
-
-// Optimistic approve / reject / dismiss: row updates immediately, real POST
-// follows. Only permanent deletes ask for confirmation.
-async function stagedDecide(stagedId, action) {
-    const row = stagedContactsCache.find(x => x.id === stagedId);
-    const prevState = row ? { review_status: row.review_status } : null;
-    const labels = { approve: 'approved', reject: 'rejected', dismiss: 'dismissed' };
-    if (row) row.review_status = action === 'approve' ? 'APPROVED' : (action === 'reject' ? 'REJECTED' : 'DISMISSED');
-    renderStagedContactsTable(stagedContactsCache, S.stagedTotal, S.stagedReviewPage, S.stagedPageSize, null, false);
-    try {
-        await api(`/api/staged-contacts/${stagedId}/${action}`, { method: 'POST' });
-        toast(`Contact ${labels[action]}`, { type: 'success' });
-        loadOverview();
-        loadStagedContacts(S.stagedReviewPage);
-    } catch (e) {
-        if (row && prevState) row.review_status = prevState.review_status;
-        renderStagedContactsTable(stagedContactsCache, S.stagedTotal, S.stagedReviewPage, S.stagedPageSize, null, false);
-        toast(`Could not ${action} contact: ${e.message}`, { type: 'error' });
-    }
-}
-
-async function approveContact(stagedId) { return stagedDecide(stagedId, 'approve'); }
-async function rejectContact(stagedId) { return stagedDecide(stagedId, 'reject'); }
-async function dismissContact(stagedId) { return stagedDecide(stagedId, 'dismiss'); }
-
-function viewStagedDetail(stagedId) {
-    const c = stagedContactsCache.find(x => x.id === stagedId);
-    if (!c) return;
-    const name = c.name || '(no name)';
-    const b = stagedBadge(c.review_status || 'NEW', c.dedup_status || 'NOT_CHECKED', c.import_status || 'NOT_IMPORTED');
-    if (c.company_only && c.review_status === 'APPROVED') b.importBadge = 'Company saved';
-    const html = `
-        <div class="dsec">
-            ${profileHeaderHTML(c)}
-            <div style="display:flex;gap:8px;flex-wrap:wrap">${b.reviewBadge}${b.dedupBadge}${b.importBadge}</div>
-        </div>
-        <div class="dsec"><h3>Extracted fields</h3><dl class="dgrid">
-            <dt>Name</dt><dd>${esc(c.name || '—')}</dd>
-            <dt>Email</dt><dd class="mono">${esc(c.email || '—')}</dd>
-            <dt>Phone</dt><dd class="mono">${esc(c.phone_primary || '—')}</dd>
-            <dt>Company</dt><dd>${esc(c.company || '—')}</dd>
-            <dt>Confidence</dt><dd class="mono">${c.confidence !== undefined && c.confidence !== null && c.confidence !== '' ? esc(c.confidence) : '—'}</dd>
-            ${contactDetailsHTML(ADDITIONAL_CONTACT_FIELDS.filter(([key]) => c[key]), c)}
-        </dl></div>
-        ${emlEvidenceHTML(c)}
-        ${provenanceHTML(c)}
-        <div class="drawer-actions">
-            <button type="button" class="btn btn-secondary btn-sm" onclick="closeDrawer(); editStagedContact(${c.id})"><svg class="icon" aria-hidden="true"><use href="#i-pencil"/></svg>Edit</button>
-            <button type="button" class="btn btn-primary btn-sm" onclick="approveContact(${c.id}); closeDrawer()"><svg class="icon" aria-hidden="true"><use href="#i-check"/></svg>Approve</button>
-            <button type="button" class="btn btn-danger btn-sm" onclick="dismissContact(${c.id}); closeDrawer()"><svg class="icon" aria-hidden="true"><use href="#i-ban"/></svg>Dismiss</button>
-        </div>`;
-    openDrawer(html, { title: 'Staged contact', sub: 'Evidence and provenance from the source file' });
-}
-
-async function editStagedContact(stagedId) {
-    const c = stagedContactsCache.find(x => x.id === stagedId);
-    if (!c) return;
-    openEditDrawer({
-        title: 'Edit staged contact',
-        sub: 'Fix fields before approving into the CRM',
-        c, emailField: 'email',
-        url: `/api/staged-contacts/${stagedId}`,
-        onSaved: () => loadStagedContacts(S.stagedReviewPage),
-        savedToast: 'Staged contact updated',
-    });
-}
-
-// Keyboard-first triage: J/K or ↑/↓ move, A approve, R reject, D dismiss,
-// Enter opens the drawer. Active only on the staged view and never while
-// typing in a field.
-function stagedKeydown(e) {
-    if (S.currentView !== 'staged') return;
-    const t = e.target;
-    if (t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.tagName === 'SELECT' || t.isContentEditable)) return;
-    if (document.getElementById('palette') && !document.getElementById('palette').hidden) return;
-    const drawer = document.getElementById('drawer');
-    if (drawer && !drawer.hidden && e.key !== 'Escape') return;
-    const rows = visibleStagedRows();
-    if (!rows.length) return;
-    const move = (delta) => {
-        stagedCursor = Math.max(0, Math.min(rows.length - 1, (stagedCursor < 0 ? (delta > 0 ? -1 : 0) : stagedCursor) + delta));
-        renderStagedContactsTable(stagedContactsCache, S.stagedTotal, S.stagedReviewPage, S.stagedPageSize, null, false);
-        const tr = $(`#stagedContactsBody tr[data-idx="${stagedCursor}"]`);
-        if (tr) {
-            tr.scrollIntoView({ block: 'nearest' });
-            const btn = tr.querySelector('.row-btn');
-            if (btn) btn.focus({ preventScroll: true });
-        }
-    };
-    switch (e.key) {
-        case 'j': case 'J': case 'ArrowDown': e.preventDefault(); move(1); break;
-        case 'k': case 'K': case 'ArrowUp': e.preventDefault(); move(-1); break;
-        case 'a': case 'A': e.preventDefault(); stagedDecide(rows[rowIdx()].id, 'approve'); break;
-        case 'r': case 'R': e.preventDefault(); stagedDecide(rows[rowIdx()].id, 'reject'); break;
-        case 'd': case 'D': e.preventDefault(); stagedDecide(rows[rowIdx()].id, 'dismiss'); break;
-        case 'Enter': {
-            const idx = rowIdx();
-            e.preventDefault();
-            viewStagedDetail(rows[idx].id);
-            break;
-        }
-    }
 }
 
 // ── Data Quality ────────────────────────────────────────────────────────────
@@ -1956,7 +1730,7 @@ function renderHistoryTable() {
             : `<span class="badge badge-error"><svg class="icon" aria-hidden="true"><use href="#i-x-circle"/></svg>${esc(r.status || 'unknown')}</span>`;
         return `<tr>
             <td class="c-file"><span class="cell mono" title="${esc(r.file || '')}">${esc(r.file || 'unknown')}</span>
-                ${!ok && r.detail ? `<small>${esc(r.detail)}</small>` : ''}</td>
+                ${r.detail ? `<small>${esc(r.detail)}</small>` : ''}</td>
             <td class="c-status">${badge}</td>
             <td class="c-count td-num">${fmtInt(r.contacts_found || 0)}</td>
             <td class="c-date"><span class="cell mono" title="${esc(r.processed_at || '')}">${esc(fmtDateTime(r.processed_at))}</span></td>
@@ -2007,7 +1781,6 @@ async function loadSettings() {
         if (settings.watch_interval !== undefined) document.getElementById('watchInterval').value = settings.watch_interval;
         $('#watchEnabled').checked = !!settings.watch;
         $('#extractionMode').value = settings.mode || 'local_only';
-        $('#importPolicy').value = settings.import_policy || 'review_first';
         markSettingsDirty(false);
     } catch (e) {
         document.getElementById('providerChain').innerHTML = '';
@@ -2321,7 +2094,7 @@ async function saveSettings() {
         watch_interval: Number((document.getElementById('watchInterval') || {}).value) || 30,
         watch: $('#watchEnabled').checked,
         mode: $('#extractionMode').value,
-        import_policy: $('#importPolicy').value,
+        import_policy: 'automatic',
         reliability: reliabilityWorking || {},
     };
     try {
@@ -2710,15 +2483,6 @@ document.addEventListener('DOMContentLoaded', () => {
         $$('#contactsBody .row-check').forEach(cb => { cb.checked = on; });
         updateBulkBar();
     });
-    const stagedBody = document.getElementById('stagedContactsBody');
-    if (stagedBody) stagedBody.addEventListener('change', (e) => { if (e.target.classList.contains('row-check')) syncStagedBulk(); });
-    const stagedAll = document.getElementById('stagedCheckAll');
-    if (stagedAll) stagedAll.addEventListener('change', () => {
-        const on = stagedAll.checked;
-        $$('#stagedContactsBody .row-check').forEach(cb => { cb.checked = on; });
-        syncStagedBulk();
-    });
-
     // Columns menu (popover where supported, hidden-toggle fallback otherwise)
     const colsBtn = document.getElementById('contactsColsBtn');
     const colsMenu = document.getElementById('contactsColsMenu');
@@ -2774,7 +2538,6 @@ document.addEventListener('DOMContentLoaded', () => {
     });
 
     // Drawer + keyboard wiring
-    document.addEventListener('keydown', stagedKeydown);
     document.addEventListener('keydown', (e) => {
         if (e.key === 'Escape') {
             const drawer = document.getElementById('drawer');
@@ -2795,7 +2558,7 @@ document.addEventListener('DOMContentLoaded', () => {
     $$('[data-close-drawer]').forEach(el => el.addEventListener('click', closeDrawer));
 
     // Settings: unsaved-changes indicator
-    ['crmDir', 'emlDir', 'watchInterval', 'watchEnabled', 'extractionMode', 'importPolicy'].forEach(id => {
+    ['crmDir', 'emlDir', 'watchInterval', 'watchEnabled', 'extractionMode'].forEach(id => {
         const el = document.getElementById(id);
         if (el) el.addEventListener('change', () => markSettingsDirty(true));
     });

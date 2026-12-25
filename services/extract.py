@@ -2,7 +2,7 @@
 #
 # Upload (intake) and folder scan (pipeline) both call process_source():
 #   adapter parse → deterministic Layer-1 → optional contract-validated AI →
-#   normalized contacts → staging (human review) → email/ledger bookkeeping.
+#   normalized contacts → staging and import policy → email/ledger bookkeeping.
 # Neither caller re-implements any step; both only decide *which* files and
 # report per-file outcomes. Deterministic results are never discarded; the
 # AI stage fills gaps and is gated by the crm-extraction.v1 contract.
@@ -39,6 +39,9 @@ class FileOutcome:
     needs_review: int = 0
     duplicates: int = 0
     imported: int = 0
+    matched: int = 0
+    companies: int = 0
+    skipped: int = 0
     warnings: list[str] = field(default_factory=list)
     error: str | None = None
 
@@ -89,7 +92,7 @@ def _enrich_documents(contacts, candidates, name, *, match_names=False):
             if previous_email and keys["email_key"] and previous_email != keys["email_key"]:
                 continue
             for key, value in candidate.items():
-                if key in ("field_origin", "field_evidence", "confidence") or not value or getattr(contact, key):
+                if key in ("field_origin", "field_evidence", "confidence", "source_sheet", "source_row") or not value or getattr(contact, key):
                     continue
                 setattr(contact, key, value)
                 contact.field_origin = {**(contact.field_origin or {}), key: "ai"}
@@ -177,7 +180,7 @@ async def process_source(con, path: str, *, chain: list | None = None,
 
     if cfg.get("mode", "local_only") not in ("ai_enrichment", "structured_ai"):
         chain = []
-    policy = policy or cfg.get("import_policy", "review_first")
+    policy = policy or cfg.get("import_policy", config.DEFAULTS["import_policy"])
     writing = False
     try:
         size_limit = file_size_limit(name)
@@ -226,23 +229,49 @@ async def process_source(con, path: str, *, chain: list | None = None,
                 warnings.extend(ai_notes)
                 _enrich_documents(contacts, ai_contacts, name)
 
+        skipped_rows = result.skipped_rows.difference(
+            (nc.source_sheet or "", nc.source_row) for nc in contacts)
+        if skipped_rows:
+            examples = ", ".join(f"{sheet} row {row}".strip()
+                                 for sheet, row in sorted(skipped_rows, key=str)[:5])
+            warnings.append(f"{len(skipped_rows)} row(s) without a usable email or phone ({examples})")
+
         con.execute("SAVEPOINT extract_file")
         writing = True
         if parsed is not None:
             source_email_id = db.insert_email(con, parsed, None if uploaded else path, source_name=name)
 
-        # ── Stage: every contact lands in the review queue ───────────────
+        # ── Preserve evidence before applying the import policy ───────────────
         staged = staging.stage_contacts(
             con, [vars(nc) for nc in contacts],
             source_type=ext.lstrip(".") or "txt",
             source_file=name,
             source_email_id=source_email_id,
             extraction_run_id=extraction_run_id,
+            preserve_repeats=policy == "automatic",
         )
 
         ids = staged["ids"]
-        imported = 0
-        if policy == "smart_import":
+        imported = matched = companies = 0
+        skipped = staged["batch_duplicates"] + len(skipped_rows)
+        if policy == "automatic":
+            summary = approve_ids(con, ids, automatic=True)
+            matched = summary["merged"]
+            companies = summary["companies"]
+            imported = summary["new"] + matched
+            skipped += summary["skipped"]
+            if summary["skipped"]:
+                warnings.append(f'{summary["skipped"]} skipped due to validation issues or ambiguous matches')
+                # IDs were allocated together under this file's write lock.
+                problems = con.execute(
+                    "SELECT source_sheet, source_row, validation_warnings FROM staged_contacts"
+                    " WHERE id BETWEEN ? AND ? AND review_status='NEEDS_REVIEW' ORDER BY id LIMIT 5",
+                    (ids[0], ids[-1]))
+                for sheet, row, issues in problems:
+                    location = f"{sheet or ''} row {row}".strip() if row else "Source contact"
+                    reason = json.loads(issues)[0] if issues else "Ambiguous match"
+                    warnings.append(f"{location} — {reason}")
+        elif policy == "smart_import":
             for sid in ids:
                 row = con.execute(
                     "SELECT * FROM staged_contacts WHERE id = ?", (sid,)
@@ -255,15 +284,20 @@ async def process_source(con, path: str, *, chain: list | None = None,
                         and staging._dedup_vs_canonical(con, dict(row))[1] == []):
                     imported += approve_ids(con, [sid])["approved"]
 
+            skipped += len(ids) - imported
+
         st = os.stat(path)
-        db.mark_processed(con, ledger_path, st.st_size, st.st_mtime, "ok", None,
+        detail = (f"{imported - matched} new, {matched} matched, {companies} companies, {skipped} skipped"
+                  if policy == "automatic" else None)
+        db.mark_processed(con, ledger_path, st.st_size, st.st_mtime, "ok", detail,
                           contacts_found=staged["staged"])
         con.execute("RELEASE extract_file")
         writing = False
         return FileOutcome(path=path, name=name, status="OK", adapter=adapter_name,
                            contacts_found=len(contacts), staged=staged["staged"],
                            needs_review=staged["needs_review"],
-                           duplicates=staged["duplicates"], imported=imported, warnings=warnings)
+                           duplicates=staged["duplicates"], imported=imported, matched=matched,
+                           companies=companies, skipped=skipped, warnings=warnings)
 
     except Exception as exc:
         if writing:

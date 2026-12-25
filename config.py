@@ -13,7 +13,7 @@ DEFAULTS = {
     # Entry: {provider, model, api_key, base_url, enabled}
     "chain": [],
     "mode": "local_only",
-    "import_policy": "review_first",
+    "import_policy": "automatic",
     "watch": False,
     "watch_interval": 30,
     "autostart": False,
@@ -71,7 +71,7 @@ def load() -> dict:
             pass
     if cfg.get("mode") not in ("local_only", "ai_enrichment", "structured_ai"):
         cfg["mode"] = "local_only"
-    if cfg.get("import_policy") not in ("review_first", "always_stage", "smart_import"):
+    if cfg.get("import_policy") not in ("automatic", "review_first", "always_stage", "smart_import"):
         cfg["import_policy"] = "review_first"
     chain = cfg.get("chain")
     cfg["chain"] = [entry for entry in chain if isinstance(entry, dict)] if isinstance(chain, list) else []

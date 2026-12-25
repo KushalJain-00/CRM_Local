@@ -25,7 +25,7 @@ def test_structured_retry_commits_complete_file_once(data_dir, tmp_path, monkeyp
     monkeypatch.setattr(llm, "extract", model)
     with closing(db.connect()) as con:
         def run():
-            result = asyncio.run(process_source(con, str(path), cfg={"mode": "structured_ai"}, chain=[{}]))
+            result = asyncio.run(process_source(con, str(path), policy="review_first", cfg={"mode": "structured_ai"}, chain=[{}]))
             con.commit()
             return result
         assert run().status == "ERROR"
@@ -204,5 +204,6 @@ def test_quota_pauses_upload_without_six_failed_files(data_dir, monkeypatch):
         llm.breaker_reset()
         assert "pause" not in client.get("/api/settings/mode").json()
         resumed = client.post("/api/intake", files=files).json()
-        assert resumed["state"] == "done" and resumed["counts"]["new"] == 6
+        assert resumed["state"] == "done" and resumed["counts"]["new"] == 1
+        assert resumed["counts"]["merged"] == 5
         assert client.get("/api/staged-contacts").json()["total"] == 6

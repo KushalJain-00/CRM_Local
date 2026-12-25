@@ -30,9 +30,9 @@ def _row_line(fallback: int, row: dict) -> str:
         if not str(k).startswith("_") and str(v or "").strip())
     return f"row {row_no}: {cells}"
 
-def build_doc_chunks(table: dict, *, source_type: str = "spreadsheet",
+def document_batches(table: dict, *, source_type: str = "spreadsheet",
                      layer1: dict | None = None,
-                     max_chars: int = MAX_CONTENT_CHARS) -> list[str]:
+                     max_chars: int = MAX_CONTENT_CHARS):
     """Split table rows into chunk prompts; header context is repeated per
     chunk. Never silently drops rows — every row appears in exactly one chunk."""
     sheet = table.get("sheet") or source_type
@@ -41,31 +41,37 @@ def build_doc_chunks(table: dict, *, source_type: str = "spreadsheet",
     contract = json.dumps(EXTRACTION_CONTRACT, ensure_ascii=False)
     layer1_json = json.dumps(layer1, ensure_ascii=False, sort_keys=True) if layer1 else "none"
 
-    lines = [_row_line(i, row) for i, row in enumerate(rows, start=2)]
     # Pre-compute chunk count for the header ("chunk N of M")
     probe = _PREAMBLE.format(source_type=source_type, layer1=layer1_json,
                              contract=contract, chunk_no=1, total_chunks=1,
                              header_block=header_line)
     budget = max_chars - len(probe) - len(_END) - 64
-    chunks: list[list[str]] = []
-    current: list[str] = []
+    chunks = []
+    current: list[tuple[str, dict]] = []
     current_len = 0
-    for line in lines:
+    for i, row in enumerate(rows, start=2):
+        line = _row_line(i, row)[:max(32, budget)]
         if current and current_len + len(line) + 1 > budget:
             chunks.append(current)
             current, current_len = [], 0
-        current.append(line)
+        current.append((line, row))
         current_len += len(line) + 1
     if current:
         chunks.append(current)
     total = len(chunks)
-    return [
-        _PREAMBLE.format(source_type=source_type, layer1=layer1_json,
-                         contract=contract, chunk_no=n + 1, total_chunks=total,
-                         header_block=header_line + "\n".join(chunk) + "\n")
-        + _END
-        for n, chunk in enumerate(chunks)
-    ]
+    for n, chunk in enumerate(chunks, 1):
+        prompt = _PREAMBLE.format(
+            source_type=source_type, layer1=layer1_json, contract=contract,
+            chunk_no=n, total_chunks=total,
+            header_block=header_line + "\n".join(line for line, _ in chunk) + "\n")
+        yield prompt + _END, [row for _, row in chunk]
+
+
+def build_doc_chunks(table: dict, *, source_type: str = "spreadsheet",
+                     layer1: dict | None = None, max_chars: int = MAX_CONTENT_CHARS) -> list[str]:
+    return [prompt for prompt, _ in document_batches(
+        table, source_type=source_type, layer1=layer1, max_chars=max_chars)]
+
 
 def merge_extraction(results: list[dict]) -> dict:
     """Merge validated crm-extraction.v1 payloads (one per chunk).
@@ -95,13 +101,15 @@ def merge_extraction(results: list[dict]) -> dict:
                 continue
             conflicts = []
             for field, value in c.items():
-                if field in ("field_evidence", "confidence"):
+                if field in ("field_evidence", "confidence", "_coordinates"):
                     continue
                 cur = existing.get(field)
                 if value not in (None, "", []) and cur not in (None, "", []) and value != cur:
                     conflicts.append(f"{field}: {cur!r} vs chunk {idx} {value!r}")
                 elif (cur in (None, "", [])) and value not in (None, "", []):
                     existing[field] = value
+                    if field in c.get("field_evidence", {}):
+                        existing.setdefault("field_evidence", {})[field] = c["field_evidence"][field]
             if conflicts:
                 merged["warnings"].append(
                     {"field": "merge", "message": f"chunk {idx} conflict(s) for {existing.get('name') or k}: {'; '.join(conflicts)}"})

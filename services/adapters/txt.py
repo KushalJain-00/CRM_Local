@@ -1,13 +1,9 @@
 # services/adapters/txt.py — TXT extraction adapter
-"""Handles .txt files: phones, emails, and a best-effort name from each line.
-
-Records group per line — a line with an email or phone yields one staged
-contact. Anything ambiguous is flagged by the validators and lands in
-NEEDS_REVIEW; nothing is dropped silently, nothing is invented.
-"""
+"""Read labelled contact cards and single-line contacts from text files."""
 import os, re
 from . import NormalizedContact, ExtractionResult
 from services.keys import EMAIL_RE as _EMAIL_RE
+from services.eml_fields import evidence, labelled_field
 # Loose candidate; digit count is validated after extraction (7–15 digits).
 _PHONE_CAND = re.compile(r"(?:\+\d{1,3}[\s\-.()/]*)?(?:\(?\d[\s\-.()/]*){7,14}\d")
 _NAME_HINT = re.compile(r"\b(?:mr|mrs|ms|dr)\.?\s+", re.I)
@@ -37,6 +33,28 @@ def _name_from_line(line: str) -> str | None:
     return None
 
 
+def _records(lines):
+    """Group consecutive labelled card fields, leaving free text line-based."""
+    card, proof = {}, {}
+    start = 0
+    for i, raw in enumerate(lines, 1):
+        line = raw.strip()
+        item = labelled_field(line)
+        if card and (not item or item[0] in card or item[0] == "name"):
+            yield start, card, proof
+            card, proof = {}, {}
+        if item:
+            key, value = item
+            if not card:
+                start = i
+            card[key] = value
+            proof[key] = evidence(value, f"Line {i}")
+        elif line:
+            yield i, line, {}
+    if card:
+        yield start, card, proof
+
+
 class TxtAdapter:
     name = "txt"
     MAX_TABLE_LINES = 500  # AI-assist table is capped; deterministic path is unaffected
@@ -49,12 +67,31 @@ class TxtAdapter:
             with open(file_path, "r", encoding="utf-8-sig", errors="replace") as f:
                 lines = f.readlines()
             contacts = []
-            for i, line in enumerate(lines):
-                line = line.strip()
-                if not line:
+            for number, line, proof in _records(lines):
+                if isinstance(line, dict):
+                    if "email" in line:
+                        line["email_primary"] = line.pop("email")
+                        proof["email_primary"] = proof.pop("email")
+                    for kind in ("email", "phone"):
+                        primary, secondary = kind + "_primary", kind + "_secondary"
+                        if primary not in line and secondary in line:
+                            line[primary] = line.pop(secondary)
+                            proof[primary] = proof.pop(secondary)
+                    if "phone_primary" not in line and "whatsapp" in line:
+                        line["phone_primary"] = line["whatsapp"]
+                        proof["phone_primary"] = proof["whatsapp"]
+                    if "phone_primary" in line and ", " in line["phone_primary"]:
+                        first, rest = line["phone_primary"].split(", ", 1)
+                        line["phone_primary"] = first
+                        line["phone_secondary"] = ", ".join(filter(None, [rest, line.get("phone_secondary")]))
+                        proof["phone_secondary"] = proof["phone_primary"]
+                    if line.get("email_primary") or line.get("phone_primary"):
+                        contacts.append(NormalizedContact(
+                            **line, source_file=os.path.basename(file_path), source_row=number,
+                            field_origin={key: "local" for key in line}, field_evidence=proof))
                     continue
                 emails = _EMAIL_RE.findall(line)
-                phones = _phones(line)
+                phones = _phones(_EMAIL_RE.sub(" ", line))
                 if not emails and not phones:
                     continue
                 nc = NormalizedContact(
@@ -64,7 +101,7 @@ class TxtAdapter:
                     phone_primary=phones[0] if phones else None,
                     phone_secondary=phones[1] if len(phones) > 1 else None,
                     source_file=os.path.basename(file_path),
-                    source_row=i + 1,
+                    source_row=number,
                     field_origin={k: "local" for k, v in
                                   (("email_primary", emails), ("phone_primary", phones))
                                   if v},

@@ -79,18 +79,31 @@ try {
         "Audit Contact"
     ) | Set-Content -Path $file -Encoding ascii
 
-    $import = & curl.exe --fail --silent --show-error --max-time 30 -F "files=@$file" "$base/api/intake"
-    if ($LASTEXITCODE -ne 0) { throw "Offline intake request failed." }
-    $result = $import | ConvertFrom-Json
-    if ($result.results[0].status -ne "OK") { throw "Offline EML extraction failed." }
+    # Simulate a browser interruption after the first batch and restart the service.
+    $import = & curl.exe --fail --silent --show-error --max-time 30 -F "total=2" -F "files=@$file" "$base/api/queue"
+    if ($LASTEXITCODE -ne 0) { throw "Offline upload failed." }
+    $token = ($import | ConvertFrom-Json).token
+    $second = Start-Process (Join-Path $program "CRM_Local.exe") -PassThru
+    if (-not $second.WaitForExit(30000)) {
+        & taskkill.exe /PID $second.Id /T /F | Out-Null
+        throw "Second launch did not reuse the existing CRM server."
+    }
+    if ($second.ExitCode -ne 0) { throw "Second launch failed." }
+    Stop-Crm
+    Start-Crm
+    $queue = Invoke-RestMethod "$base/api/queue"
+    if ($queue.token -ne $token -or $queue.received -ne 1) { throw "Upload did not survive restart." }
+    Invoke-RestMethod "$base/api/queue/$token/resume" -Method Post | Out-Null
+    $deadline = (Get-Date).AddSeconds(30)
+    do {
+        Start-Sleep -Milliseconds 200
+        $result = Invoke-RestMethod "$base/api/queue"
+    } while ($result.state -eq "running" -and (Get-Date) -lt $deadline)
+    if ($result.completed -ne 1) { throw "Offline EML extraction failed." }
 
     $roles = @{ "audit@example.com" = "From"; "review@example.com" = "To";
                 "team@example.com" = "Cc"; "archive@example.com" = "Bcc" }
-    $staged = (Invoke-RestMethod "$base/api/staged-contacts").rows
-    if ($staged.Count -ne 4) { throw "Expected all four mailboxes in staged review." }
-    $body = @{staged_ids = @($staged.id); action = "approve"} | ConvertTo-Json
-    $approval = Invoke-RestMethod "$base/api/staged-contacts/approve" -Method Post -ContentType "application/json" -Body $body
-    if ($approval.approved -ne 4) { throw "Mailbox approval count differs from intake." }
+    if ($result.counts.new -ne 4) { throw "Automatic import did not save all four mailboxes." }
     $contacts = (Invoke-RestMethod "$base/api/contacts").rows
     foreach ($address in $roles.Keys) {
         $person = @($contacts | Where-Object { $_.email_primary -eq $address })
@@ -126,7 +139,7 @@ try {
     if (-not (Test-Path (Join-Path $env:APPDATA "CRM_Local\crm.db"))) {
         throw "Uninstall removed the CRM database."
     }
-    Write-Host "Windows installer smoke passed: install, launch, import, review, export, restart, uninstall."
+    Write-Host "Windows installer smoke passed: install, launch, automatic import, export, restart, uninstall."
 } finally {
     Stop-Crm
     $env:APPDATA = $originalAppData

@@ -841,6 +841,9 @@ def counts():
 
         # staged pending review (needs the v3 table; absent pre-migration)
         if con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='staged_contacts'").fetchone():
+            from services.staging import PREVIOUS_IMPORTS
+            out["previous_imports"] = con.execute(
+                f"SELECT EXISTS(SELECT 1 FROM staged_contacts WHERE {PREVIOUS_IMPORTS})").fetchone()[0]
             out["staged"] = con.execute(
                 "SELECT count(*) FROM staged_contacts"
                 " WHERE review_status IN ('NEW','NEEDS_REVIEW','READY')").fetchone()[0]

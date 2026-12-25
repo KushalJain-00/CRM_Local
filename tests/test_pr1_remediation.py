@@ -62,10 +62,11 @@ def test_multipart_upload_processes_real_csv(data_dir):
     assert body["results"][0]["status"] == "OK", body["results"]
     assert body["results"][0]["contacts_found"] >= 2
     assert body["counts"]["new"] >= 2
-    # D-007/D-030: intake stages; canonical rows are written only at approval.
+    # Automatic approval preserves both source records and contact links.
     import db
     con = db.connect("crm")
-    assert con.execute("SELECT count(*) FROM contacts").fetchone()[0] == 0
+    assert con.execute("SELECT count(*) FROM contacts").fetchone()[0] == 2
+    assert con.execute("SELECT count(crm_contact_id) FROM staged_contacts").fetchone()[0] == 2
     rows = [tuple(r) for r in con.execute(
         "SELECT name, email FROM staged_contacts").fetchall()]
     assert ("Asha Rao", "asha@example.com") in rows

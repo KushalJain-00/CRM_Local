@@ -29,7 +29,7 @@ _EDITABLE_FIELDS = {
 
 
 class ContactFieldsIn(BaseModel):
-    fields: dict
+    fields: dict[str, str | None]
 
 
 
@@ -170,8 +170,6 @@ async def get_contact(contact_id: int):
 @router.patch("/contacts/{contact_id}")
 async def update_contact(contact_id: int, body: ContactFieldsIn):
     fields = body.fields or {}
-    if not isinstance(fields, dict):
-        raise HTTPException(422, "fields must be an object")
     unknown = sorted(set(fields) - _EDITABLE_FIELDS)
     if unknown:
         raise HTTPException(422, f"unknown fields: {', '.join(unknown)}")
@@ -185,10 +183,8 @@ async def update_contact(contact_id: int, body: ContactFieldsIn):
             f"SELECT id, company, company_id FROM contacts WHERE id = ? AND {live}", (contact_id,)).fetchone()
         if row is None:
             raise HTTPException(404, "contact not found")
-        sets, vals = [], []
+        sets, vals = ["updated_at = ?"], [db.now_iso()]
         for key, val in fields.items():
-            if val is not None and not isinstance(val, str):
-                val = str(val)
             sets.append(f"{key} = ?")
             vals.append(val)
         contact_cols = {r[1] for r in con.execute("PRAGMA table_info(contacts)").fetchall()}

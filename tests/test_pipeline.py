@@ -42,15 +42,15 @@ def test_scan_processes_eml_and_pushes_to_crm(data_dir, tmp_path, monkeypatch):
     result = asyncio.run(pipeline.scan("all"))
     assert result["ok"] is True
     counts = db.counts()
-    # D-007: intake/scan stages; canonical contacts are written only at approval.
+    # The automatic policy saves each valid contact and keeps its source link.
     assert counts["emails"] == 1
-    assert counts["crm"] == 0
-    assert counts["staged"] == 3
+    assert counts["crm"] == 3
+    assert counts["staged"] == 0
 
     con = db.connect("eml")
     rows = con.execute("SELECT * FROM staged_contacts WHERE source_type = 'eml'").fetchall()
     assert {row["email_key"] for row in rows} == {"vikram@example.com", "sales@acme.com"}
-    assert all(row["import_status"] == "NOT_IMPORTED" for row in rows)
+    assert all(row["import_status"] == "NEW_CONTACT_CREATED" for row in rows)
     links = con.execute("SELECT staged_contact_id FROM email_staged_links").fetchall()
     assert {link[0] for link in links} == {row["id"] for row in rows}
     con.close()

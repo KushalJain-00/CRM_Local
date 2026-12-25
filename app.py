@@ -12,7 +12,7 @@ if getattr(sys, "frozen", False) and sys.stderr is None:
     sys.stderr = open(os.devnull, "w")
 
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
 
 from fastapi import FastAPI, HTTPException
@@ -42,12 +42,19 @@ async def _lifespan(app: FastAPI) -> AsyncGenerator[None, None]:
     # after a crash. SQLite recovers them automatically on first open.
     app.state.database_ready = db.init()
     config.lock_down()
+    app.state.upload_queue = None
+    app.state.scan_task = None
     if app.state.database_ready and config.load().get("watch"):
         pipeline.start_watch()
     try:
         yield
     finally:
         pipeline.stop_watch()
+        if app.state.upload_queue:
+            await app.state.upload_queue.stop()
+        if app.state.scan_task and not app.state.scan_task.done():
+            app.state.scan_task.cancel()
+            await asyncio.gather(app.state.scan_task, return_exceptions=True)
 
 app = FastAPI(title="CRM Local", openapi_url=None, lifespan=_lifespan)  # type: ignore
 
@@ -170,32 +177,76 @@ def _free_port(preferred: int = 8000, tries: int = 11) -> int:
                 continue
     return preferred
 
+def _claim_desktop(handle):
+    """Lock byte zero for the server lifetime. The OS releases it on a crash."""
+    try:
+        if os.name == "nt":
+            import msvcrt
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except (PermissionError, BlockingIOError):
+        return False
+    return True
+
+
+@contextmanager
+def _desktop_session():
+    """A second desktop launch should open the existing queue, even mid-file."""
+    import time
+    with (config.data_dir() / ".desktop.lock").open("a+b", buffering=0) as handle:
+        for _ in range(100):
+            if _claim_desktop(handle):
+                port = int(os.environ.get("PORT", 0)) or _free_port()
+                handle.truncate(1)
+                handle.seek(1)
+                handle.write(str(port).encode("ascii"))
+                yield port, True
+                return
+            # Windows denies reads of the locked byte. The port starts at byte one.
+            handle.seek(1)
+            raw = handle.read(6)
+            if raw.isdigit() and 0 < int(raw) < 65536:
+                yield int(raw), False
+                return
+            time.sleep(.05)
+        raise RuntimeError("Could not locate the running CRM Local desktop session")
+
+
+def _open_when_listening(host, port):
+    import webbrowser
+    import socket
+    import time
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        try:
+            with socket.create_connection((host, port), timeout=0.5):
+                pass
+        except OSError:
+            time.sleep(0.2)
+            continue
+        webbrowser.open(f"http://{host}:{port}")
+        return
+
+
 def main() -> None:
     import uvicorn
-    port = int(os.environ.get("PORT", 0)) or _free_port()
     host = "127.0.0.1"
     if getattr(sys, "frozen", False):
         import threading
-        import webbrowser
-        import socket
-        import time
-
-        def open_when_listening():
-            deadline = time.monotonic() + 30
-            while time.monotonic() < deadline:
-                try:
-                    with socket.create_connection((host, port), timeout=0.5):
-                        pass
-                except OSError:
-                    time.sleep(0.2)
-                    continue
-                webbrowser.open(f"http://{host}:{port}")
+        with _desktop_session() as (port, owner):
+            if not owner:
+                _open_when_listening(host, port)
                 return
-
-        threading.Thread(target=open_when_listening, daemon=True).start()
+            threading.Thread(target=_open_when_listening, args=(host, port), daemon=True).start()
+            uvicorn.run(app, host=host, port=port, log_level="warning")
     else:
-        print(f"\n  CRM Local — http://127.0.0.1:{port}\n")
-    uvicorn.run(app, host=host, port=port, log_level="warning")
+        port = int(os.environ.get("PORT", 0)) or _free_port()
+        print(f"\n  CRM Local — http://{host}:{port}\n")
+        uvicorn.run(app, host=host, port=port, log_level="warning")
+
 
 if __name__ == "__main__":
     main()

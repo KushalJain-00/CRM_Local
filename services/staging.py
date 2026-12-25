@@ -1,11 +1,25 @@
 # services/staging.py — the ONLY write path for extracted contacts.
-# Extracted records are staged for human review (D-006/D-007); canonical
+# Preserve extracted records for provenance (D-006/D-007). Canonical
 # contacts are created/enriched exclusively by the approval flow.
 import json
 from datetime import datetime, timezone
 
 from services import validation, dedup
 from services.keys import record_keys, identity_key
+
+
+# Historical rows must have passed validation. Do not retry rejected records,
+# unverified legacy migrations, or AI results from before source checks.
+PREVIOUS_IMPORTS = """
+    review_status IN ('READY', 'NEEDS_REVIEW')
+    AND import_status='NOT_IMPORTED' AND pushed_to_crm=0 AND crm_contact_id IS NULL
+    AND validation_status='VALID' AND validation_warnings IS NULL
+    AND dedup_status IN ('UNIQUE','EXACT_DUPLICATE')
+    AND (email_key IS NOT NULL OR phone_key IS NOT NULL)
+    AND CASE WHEN json_valid(field_evidence) THEN NOT EXISTS (
+        SELECT 1 FROM json_each(field_evidence, '$.field_origin') WHERE value='ai'
+    ) ELSE 0 END
+"""
 
 
 def _now() -> str:
@@ -46,7 +60,7 @@ def company_only(row):
 
 
 def _dedup_vs_canonical(con, d: dict) -> tuple[str, list[int]]:
-    """Band the staged record against canonical contacts. Human decides; we report."""
+    """Report the match band and candidate IDs for the import policy."""
     keys = record_keys(d)
     cands: list[int] = []
     try:
@@ -54,6 +68,10 @@ def _dedup_vs_canonical(con, d: dict) -> tuple[str, list[int]]:
             cands += [r[0] for r in con.execute(
                 "SELECT id FROM contacts WHERE email_key = ? AND deleted_at IS NULL",
                 (keys["email_key"],)).fetchall()]
+            # Older imports may have a primary address but no stored key.
+            cands += [r[0] for r in con.execute(
+                "SELECT id FROM contacts WHERE email_key IS NULL AND email_primary IS NOT NULL"
+                " AND deleted_at IS NULL AND lower(trim(email_primary)) = ?", (keys["email_key"],))]
         if keys["phone_key"]:
             cands += [r[0] for r in con.execute(
                 "SELECT id FROM contacts WHERE phone_key = ? AND deleted_at IS NULL",
@@ -89,7 +107,7 @@ def _dedup_vs_canonical(con, d: dict) -> tuple[str, list[int]]:
 def stage_contacts(con, contacts: list[dict], *, source_type: str, source_file: str,
                    source_email_id: int | None = None, source_row: int | None = None,
                    extraction_run_id: int | None = None,
-                   raw_source_data=None) -> dict:
+                   raw_source_data=None, preserve_repeats=False) -> dict:
     """Insert staged_contacts rows for extracted contacts. Returns per-file counts.
 
     Never writes canonical tables. Missing identity (no email AND no phone)
@@ -107,7 +125,7 @@ def stage_contacts(con, contacts: list[dict], *, source_type: str, source_file: 
         if (d.get("field_evidence") or {}).get("company_only") and d.get("company"):
             # A legal suffix can distinguish two standalone companies.
             batch_key = ("company", d["company"].casefold().strip(), keys["website_key"])
-        if batch_key != ("n", None, None):
+        if not preserve_repeats and batch_key != ("n", None, None):
             if batch_key in seen_keys:
                 counts["batch_duplicates"] += 1
                 continue

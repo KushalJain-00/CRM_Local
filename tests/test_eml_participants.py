@@ -95,7 +95,7 @@ def test_ai_cannot_remove_recipients_or_share_sender_fields(data_dir, tmp_path, 
     path.write_bytes(MESSAGE)
     with closing(db.connect()) as con:
         outcome = asyncio.run(process_source(con, str(path), chain=[{"provider": "openrouter"}],
-                              cfg={"mode": "local_only" if ai_mode == "off" else "ai_enrichment"}))
+                              policy="review_first", cfg={"mode": "local_only" if ai_mode == "off" else "ai_enrichment"}))
         assert outcome.status == "OK" and outcome.staged == len(EXPECTED)
         assert len(calls) == (0 if ai_mode == "off" else 1)
         staged = {r["email"]: dict(r) for r in con.execute("SELECT * FROM staged_contacts")}
@@ -142,7 +142,7 @@ def test_absent_or_ambiguous_sender_keeps_recipient_identities():
 
 def test_archive_links_companies_search_and_recovery(data_dir):
     with TestClient(app) as client:
-        upload = client.post("/api/intake", files={"files": ("same-name.eml", MESSAGE)}).json()
+        upload = client.post("/api/intake", data={"policy": "review_first"}, files={"files": ("same-name.eml", MESSAGE)}).json()
         assert upload["results"][0]["contacts_found"] == len(EXPECTED)
         batch = client.get("/api/staged-contacts").json()["rows"]
         first_id = batch[0]["source_email_id"]
@@ -166,8 +166,8 @@ def test_archive_links_companies_search_and_recovery(data_dir):
             legacy = con.execute("INSERT INTO eml_emails (file_name,to_emails,cc_emails,bcc_emails) VALUES (?,?,?,?)",
                                  ("same-name.eml", "Earlier <old@example.org>", "other@example.org", "OLD@example.org")).lastrowid
         endpoint = "/api/emails/recover-recipients"
-        assert client.post(endpoint + "?size=1").json() == {"staged": 0, "examined": 1, "after_id": first_id, "has_more": True}
-        assert client.post(endpoint + f"?after_id={first_id}").json()["staged"] == 2
+        assert client.post(endpoint + "?automatic=false&size=1").json() == {"staged": 0, "examined": 1, "after_id": first_id, "has_more": True}
+        assert client.post(endpoint + f"?automatic=false&after_id={first_id}").json()["staged"] == 2
         recovered = client.get(f"/api/emails/{legacy}").json()["related_contacts"]
         old = next(c for c in recovered if c["email"] == "old@example.org")
         assert old["roles"] == ["To", "Bcc"]
@@ -240,7 +240,7 @@ Email: josé@river.example, personal@river.example
 Secondary email: office@river.example; second.office@river.example
 """.encode()
     with TestClient(app) as client:
-        result = client.post("/api/intake", files={"files": ("utf8.eml", raw)}).json()
+        result = client.post("/api/intake", data={"policy": "review_first"}, files={"files": ("utf8.eml", raw)}).json()
         assert result["results"][0]["contacts_found"] == 2
         staged = client.get("/api/staged-contacts").json()["rows"]
         assert {c["name"] for c in staged} == {"José Díaz", "नम्रता"}

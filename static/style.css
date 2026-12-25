@@ -969,6 +969,17 @@
   /* file queue */
   .file-queue { display: flex; flex-direction: column; gap: var(--s-2); }
   .file-queue:empty { display: none; }
+  #view-extract .actions, .file-queue:not(:empty), .queue-status:not(:empty),
+  #view-extract .pagination:not(:empty) { margin-top: var(--s-3); }
+  .queue-status { font-size: var(--fs-13); line-height: 1.55; overflow-wrap: anywhere; }
+  .queue-item.is-processing { border-color: var(--accent); }
+  .queue-item .q-detail { grid-column: 1 / -1; font-size: var(--fs-12); color: var(--text-secondary); }
+  .queue-item .q-error { overflow-wrap: anywhere; }
+  #view-extract .pagination { flex-wrap: wrap; }
+  @media (max-width: 540px) {
+    #view-extract .q-size, #view-extract .q-ic { display: none; }
+    #view-extract .queue-item { grid-template-columns: minmax(0, 1fr) auto auto; }
+  }
   .queue-item {
     display: grid;
     grid-template-columns: auto minmax(0, 1fr) auto auto auto;

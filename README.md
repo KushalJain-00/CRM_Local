@@ -1,39 +1,40 @@
 # CRM Local
 
-A Windows desktop app that reads two folders on your machine, extracts business contacts, and keeps them in local databases. No accounts, no cloud database, no hosting. The only network traffic is the LLM provider you configure.
+A Windows desktop app that reads two folders on your machine, extracts business contacts, and keeps them in one local database. No accounts, no cloud database, no hosting. The only network traffic is the LLM provider you configure.
 
 
 
 ## What it does
 
-- **One unified database** — `crm.db` holds everything: contacts, companies, emails, files ledger, staged review queue, extraction runs, provenance and dedup keys.
-- **Staged review** — extracted contacts never enter the CRM until you approve them; duplicates, conflicts and invalid values are flagged, not hidden.
-- **Folder scan (optional)** — `.xlsx`, `.xls`, `.csv`, `.pdf` from a CRM folder and `.eml` from an EML folder can be scanned in date order; re-scans skip unchanged files.
+- **One unified database** — `crm.db` holds everything: contacts, companies, emails, files ledger, source records, extraction runs, provenance and dedup keys.
+- **Automatic import** saves valid contacts and fills empty fields on clear matches. The summary shows new contacts, matches and skipped records.
+- **Folder scan (optional)** — `.xlsx`, `.xls`, `.csv`, `.pdf`, `.txt` from a CRM folder and `.eml` from an EML folder can be scanned in date order; re-scans skip unchanged files.
 - Every processed file is recorded in a ledger, so a rescan never processes the same file twice.
 - Contacts are shown as a sheet inside the app and can be downloaded as a styled Excel file at any time.
-- Staged contacts go through review/approval before entering the canonical CRM database.
 - Full source provenance and evidence tracking for every extracted field.
 
 ## Install
 
 1. Run `CRM_Local-Setup.exe` (or `CRM_Local.exe` for a portable copy).
 2. The app opens in your browser at `http://127.0.0.1:<port>`.
-3. On **Extract**, drop CSV/XLSX/XLS/PDF/TXT/EML files — extraction is staged for review.
-4. Open **Staged review** to approve, edit, reject or dismiss each extracted contact.
+3. On **Extract**, select CSV, XLSX, XLS, PDF, TXT or EML files and start extraction.
+4. Open **Contacts** to view or edit saved records. If **Import previous results** appears on Extract, use it to bring in eligible local records from earlier versions.
 
 Windows SmartScreen may warn about an unsigned installer. Choose **More info → Run anyway**. Installation is per-user and needs no admin rights; uninstalling does not delete your data in `%APPDATA%\CRM_Local\`.
 
 ### Importing email contacts
 
-For model-assisted extraction across a whole email, choose **Settings → Processing → Full-message AI extraction (all contacts and recipients)**. This sends the mailbox headers and decoded message text, including quoted correspondence, to your configured providers. Results appear in **Staged review** with email roles, company names and supporting evidence.
+For model-assisted extraction across a whole email, choose **Settings → Processing → Full-message AI extraction (all contacts and recipients)**. This sends the mailbox headers and decoded message text, including quoted correspondence, to your configured providers. Saved contacts appear in **Contacts** with email roles, company names and supporting evidence.
 
-For a large archive, keep the originals in the configured EML folder and use **Extract → Scan saved folders**. Each completed file is committed separately. Run the scan again after an interruption or provider failure to resume. For a browser upload, **Retry failed files** works while the selected files remain in the open tab. After closing the tab, select the failed originals again. Check the processing history for per-file errors.
+For a large archive, keep the originals in the configured EML folder and use **Extract → Scan saved folders**. After an interruption, scan again to skip completed, unchanged files. The live list shows the current file and the outcome for each file.
 
-If all AI providers are temporarily unavailable, uploads pause and show the earliest retry time in your local time zone. Keep the tab open. After the limit resets or you configure a working provider, choose **Resume extraction** to retry waiting and failed files. Completed files stay in review. Clearing CRM data does not reset provider quotas.
+For uploads, keep Chrome open until the transfer finishes. Extraction then runs in CRM Local. Reopen **Extract** to check progress. If CRM Local also stopped, choose **Resume extraction** to continue from the first unfinished file with your current settings. If transfer stopped early, choose **Process received files** and select any missing originals separately.
 
-On **Extract**, select or drop the original EML files. Each address in From, To, Cc and Bcc gets a staged contact with its role. An address appearing in multiple roles shares one row for that message. Company names, titles and alternate contact details carry evidence when the message identifies their owner. A Bcc address can be recovered only from a copy that contains it.
+When full-message AI pauses for a provider limit, check the retry time or change providers in Settings, then choose **Resume extraction**. For individual errors, retry one file or choose **Retry failed files**. Clearing the queue discards unfinished local copies and keeps saved contacts.
 
-Open **Emails** and select a subject to inspect the saved message and its contacts. For mail imported with an older version, choose **Recover recipients** to stage missing addresses from saved headers. Review the results in **Staged review**. Repeating recovery preserves prior edits and dismissals.
+On **Extract**, select or drop the original EML files. Each address in From, To, Cc and Bcc retains its role in the source record. An address appearing in multiple roles shares one row for that message. Company names, titles and alternate contact details carry evidence when the message identifies their owner. A Bcc address can be recovered only from a copy that contains it.
+
+Open **Emails** and select a subject to inspect the saved message and its contacts. For mail imported with an older version, choose **Recover recipients** to import missing addresses from saved headers. Find them in **Contacts**. Repeating recovery preserves prior edits and dismissals.
 
 ## Settings
 
@@ -56,7 +57,7 @@ Add providers in **Settings → Add provider**. Choose a local or cloud provider
 | Anthropic | `claude-3-5-sonnet-latest` |
 | Ollama | any local model, host default `http://localhost:11434` |
 
-Use the arrows to reorder. Local only is the default, even if you have saved providers. Review first is the default import policy.
+Use the arrows to reorder. Local only is the default, even if you have saved providers. Validated contacts are saved automatically.
 
 ### Watch mode
 
@@ -67,7 +68,8 @@ With folder watching enabled in Settings, the app scans both folders on an inter
 ```
 %APPDATA%\CRM_Local\
   config.json   (settings + provider keys, owner-only)
-  crm.db        (your entire CRM)
+  crm.db        (your CRM and extraction checkpoints)
+  batch-*/      (temporary copies of unfinished uploads)
 ```
 
 Back up that folder by copying it. Deleting it resets the app.
@@ -114,7 +116,7 @@ Requires Python 3.12+ on Windows.
 build_windows.bat
 ```
 
-Produces `dist\CRM_Local.exe` and, if Inno Setup 6 is installed, `dist\CRM_Local-Setup.exe`. Windows CI installs the generated installer into a temporary profile and checks launch, offline EML approval, Excel export, restart, and uninstall. Run the same probe from PowerShell with `./tools/smoke_windows_installer.ps1`.
+Produces `dist\CRM_Local.exe` and, if Inno Setup 6 is installed, `dist\CRM_Local-Setup.exe`. Windows CI installs the generated installer into a temporary profile and checks launch, automatic offline EML import, Excel export, restart, and uninstall. Run the same probe from PowerShell with `./tools/smoke_windows_installer.ps1`.
 
 ### Linux/macOS for development
 
@@ -152,13 +154,13 @@ requirements-dev.txt  — includes pytest for testing
 
 ### Staged contacts (D-030)
 
-New `staged_contacts` table holds extraction results pending human review. Three independent status dimensions:
+The `staged_contacts` table preserves extraction history and links to saved contacts. It tracks three independent statuses.
 
 - **review_status**: NEW → NEEDS_REVIEW → READY/APPROVED/REJECTED/DISMISSED
 - **dedup_status**: NOT_CHECKED → UNIQUE/EXACT_DUPLICATE/PROBABLE_DUPLICATE/CONFLICT
 - **import_status**: NOT_IMPORTED → NEW_CONTACT_CREATED/EXISTING_CONTACT_ENRICHED/IMPORT_FAILED
 
-All 17 fields from `eml_contacts` are preserved in `staged_contacts.raw_source_data` (JSON). Write path is redirected: ALL canonical upserts go through staging approval or the Smart Import policy gate.
+All 17 fields from `eml_contacts` are preserved in `staged_contacts.raw_source_data` (JSON). Write path is redirected: ALL canonical upserts go through the shared approval service.
 
 ### CHECK constraints on staged_contacts
 
@@ -216,9 +218,9 @@ Layer 2: Optional LLM enrichment (OpenRouter / provider chain)
     ↓
 validate_extraction_result() against crm-extraction.v1 contract
     ↓
-Store in staged_contacts (pending review)
+Preserve source rows in staged_contacts
     ↓
-Human: Review → Approve/Reject
+Apply automatic validation and identity checks
     ↓
 Upsert to contacts/companies (local-wins: only overwrite empty fields)
     ↓
@@ -253,3 +255,13 @@ License terms have **not** been provided with this release — do not
 redistribute publicly until the project owner adds a `LICENSE` file. See
 `THIRD_PARTY_NOTICES.md` (PyMuPDF AGPL-3.0 / Artifex commercial dual
 license) before distributing to clients.
+
+
+### Contact editing and browser recovery check
+
+With the development virtual environment, Node.js, Playwright and Chromium installed,
+run `node tools/smoke_contact_edit.cjs`. Set `CRM_TEST_CHROME` to use a local Chrome
+executable or `CRM_TEST_PYTHON` to select another project interpreter. The check uses
+a temporary database and exercises previous imports, CSV upload, both Edit buttons,
+persistence after a reload and closing Chrome mid-extraction. A fresh browser
+profile then verifies the file counts and saved contacts.

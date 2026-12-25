@@ -111,7 +111,7 @@ GET /api/contacts?filter=company:eq:Acme&filter=created_at:gte:2026-01-01&filter
 | Review status | `NEW`, `NEEDS_REVIEW`, `READY`, `APPROVED`, `REJECTED`, `DISMISSED` | `PRODUCT.md:36` |
 | Dedup status | `NOT_CHECKED`, `UNIQUE`, `EXACT_DUPLICATE`, `PROBABLE_DUPLICATE`, `CONFLICT` | `PRODUCT.md:36` |
 | Import status | `NOT_IMPORTED`, `NEW_CONTACT_CREATED`, `EXISTING_CONTACT_ENRICHED`, `IMPORT_FAILED` | `PRODUCT.md:36` |
-| Import policy | `review_first`, `smart_import`, `always_stage` | spec §4.1 (`ADVANCED_EXTRACTION_SPEC.md:221`); default `review_first` (D-008) |
+| Import policy | `automatic`, `review_first`, `smart_import`, `always_stage` | spec §4.1 (`ADVANCED_EXTRACTION_SPEC.md:221`); default `automatic` (D-034) |
 | Extraction mode | `local_only`, `ai_enrichment` | spec §4.1 (`ADVANCED_EXTRACTION_SPEC.md:220`) |
 | Job state | `queued`, `running`, `done`, `failed`, `cancelled`, `cancelling` | §1.4 |
 | Validation category | `INVALID`, `SUSPICIOUS`, `MISSING`, `UNCERTAIN`, `FIELD_MAPPING_ERROR`, `POSSIBLE_DUPLICATE`, `CONFLICT` | spec §5.2 (`ADVANCED_EXTRACTION_SPEC.md:273`) |
@@ -123,7 +123,7 @@ Unknown enum value → 422 `VALIDATION_ERROR`.
 
 ### 1.8 Content types
 
-- Requests: `application/json; charset=utf-8` (except `POST /api/intake` = `multipart/form-data`, and folder paths endpoints which are JSON).
+- Requests: `application/json; charset=utf-8` (except `POST /api/intake` and `POST /api/queue` = `multipart/form-data`, and folder paths endpoints which are JSON).
 - Responses: JSON UTF-8; file downloads set `Content-Disposition: attachment; filename="…"` and the matching MIME (XLSX `application/vnd.openxmlformats-officedocument.spreadsheetml.sheet`, CSV `text/csv`, PDF `application/pdf`, VCF `text/vcf`, ZIP `application/zip`).
 - **No endpoint ever returns HTML or executes server-rendered content.**
 
@@ -138,9 +138,46 @@ Endpoints with side effects that a client may retry carry an optional `Idempoten
 
 ### 1.10 Canonical-write rule (D-007) — applies to import flows
 
-**Staged → canonical writes happen only through approval endpoints (or the programmatic Smart-Import gate).** No intake, scan, job, or reprocess endpoint may write `contacts`/`companies` directly. Enforced by QA P0-3 (static grep gate: `intake.py`/`pipeline.py` contain no direct `upsert_contact`/`insert_eml_contact` calls). Manual user CRUD (Phase 3) is a separate, user-initiated write — see §7 Q1.
+**Staged → canonical writes happen only through approval endpoints (or the programmatic import policy gate).** No intake, scan, job, or reprocess endpoint may write `contacts`/`companies` directly. Enforced by QA P0-3 (static grep gate: `intake.py`/`pipeline.py` contain no direct `upsert_contact`/`insert_eml_contact` calls). Manual user CRUD (Phase 3) is a separate, user-initiated write — see §7 Q1.
 
 ---
+
+### 1.11 Current desktop behavior (D-034)
+
+The desktop sends `policy=automatic` for multipart intake and folder scans and
+`automatic=true` for recipient recovery. The watcher uses the same policy.
+Older policies remain available to API clients. The staged review screen has
+been retired. The source tables and compatibility endpoints remain available.
+
+`POST /api/intake/previous` is an explicit request to import previously validated
+local records. Eligibility is indicated by `counts.previous_imports` in
+`GET /api/status`. The server rechecks current identities inside the write
+transaction. No historical records are imported on startup.
+
+The result contains `new`, `merged` (matched, including unchanged contacts),
+`companies` (standalone businesses) and `skipped`. These appear in `counts` for
+intake and `stats` for scans. File errors are counted separately. The per-file
+`imported` value includes both new and matched contacts.
+
+### 1.12 Desktop recovery (D-035)
+
+- `POST /api/queue` accepts multipart `files`, `total`, zero-based `offset` and
+  `policy=automatic`. The 202 response includes `token` and `received`. Send
+  that token with subsequent batches. Processing begins after the last batch.
+  D-033 limits apply per request. A stale token or offset returns 409.
+- `GET /api/queue?page=1` returns `state`, `files` and, for a nonempty queue,
+  `token`, `current`, `total`, `received`, `completed`, `failed` and `counts`.
+  Counts cover all files. Each page includes up to 30 files in upload order.
+  States are `empty`, `uploading`, `running`, `paused` and `done`. Inspect `failed`
+  even when done.
+- `POST /api/queue/{token}/resume` starts unfinished files with current settings
+  (202). Optional `index` selects one file by zero-based position across pages.
+  Resuming a partial transfer finalizes the received subset. `DELETE /api/queue/{token}`
+  clears the queue and temporary copies. Both reject a running queue (409).
+- `POST /api/scan?background=true&policy=automatic` starts a folder scan.
+  `GET /api/scan/progress?page=1` returns live per-file progress using the same
+  pagination. A fresh scan uses the file ledger after a service restart.
+  Synchronous intake and scan remain available.
 
 ## 2. Router module map (D-010)
 
@@ -155,13 +192,13 @@ D-010: routes move into an `api/` package (reference pattern); the same change u
 | `api/__init__.py` | exports routers | — (new) |
 | `api/system.py` | `GET /api/health`, `GET /api/status`, `POST /api/autostart` | `app.py:90-103`, `app.py:263-283` |
 | `api/settings.py` | `GET/POST /api/settings`, `GET/PUT /api/settings/mode`, all `/api/providers*` | `app.py:160-172`, `app.py:253-256` |
-| `api/intake.py` | `POST /api/intake`, `POST /api/scan`, `POST /api/pick-folder`, `POST /api/open-folder`, `POST /api/mapping/detect` | `app.py:136-145`, `app.py:128-133`, `app.py:231-250` |
+| `api/intake.py` | `GET/POST /api/queue`, `POST /api/queue/{token}/resume`, `DELETE /api/queue/{token}`, `GET /api/scan/progress`, `POST /api/intake`, `POST /api/intake/previous`, `POST /api/scan`, `POST /api/pick-folder`, `POST /api/open-folder`, `POST /api/mapping/detect` | `app.py:136-145`, `app.py:128-133`, `app.py:231-250` |
 | `api/jobs.py` | `GET /api/jobs`, `GET /api/jobs/{job_id}`, `POST /api/jobs/{job_id}/cancel` | `app.py:148-157` |
 | `api/staging.py` | all `/api/staged*` (Review Queue) | net-new |
 | `api/history.py` | `GET /api/history`, `POST /api/history/{file_id}/reprocess` | net-new (P-12) |
 | `api/contacts.py` | `/api/contacts*` incl. filtered XLSX export and linked email sources | `app.py:175-211` |
 | `api/companies.py` | `/api/companies*` incl. merge | net-new (P-8) |
-| `api/emails.py` | `GET /api/emails`, `GET /api/emails/{id}` | net-new (P-10) |
+| `api/emails.py` | `GET /api/emails`, `GET /api/emails/{id}`, `POST /api/emails/recover-recipients` | net-new (P-10) |
 | `api/calls.py` | `/api/calls*`, `/api/follow-ups*` | net-new (P-11) |
 | `api/notes.py` | `/api/notes*`, `/api/tags*`, `/api/views*` | net-new (P-18) |
 | `api/duplicates.py` | `/api/duplicates*` incl. merge | net-new (P-6 read side) |
@@ -205,7 +242,7 @@ D-010: routes move into an `api/` package (reference pattern); the same change u
 | 12 | POST | `/api/providers/{id}/disable` | disable | 2 | `api/settings.py` | net-new |
 | 13 | PUT | `/api/providers/order` | reorder failover chain | 2 | `api/settings.py` | net-new |
 | 14 ★ | POST | `/api/providers/{id}/test` | live provider test | 2 | `api/settings.py` | replaces `POST /api/test-llm` exists `app.py:253-256` |
-| 15 ★ | GET | `/api/settings/mode` | `mode` + `import_policy` | 2 | `api/settings.py` | net-new; default `review_first` (D-008) |
+| 15 ★ | GET | `/api/settings/mode` | `mode` + `import_policy` | 2 | `api/settings.py` | net-new; default `automatic` (D-034) |
 | 16 ★ | PUT | `/api/settings/mode` | set mode/policy | 2 | `api/settings.py` | net-new |
 | 17 ★ | POST | `/api/intake` | **multipart** universal intake (6 formats) → job | 2 | `api/intake.py` | exists `app.py:136-145` — transport changes (D-009), path-list form deleted (SEC-05) |
 | 18 | GET | `/api/jobs` | list jobs | 2 | `api/jobs.py` | net-new |
@@ -290,7 +327,7 @@ Selected ~22 specs: every ★-cluster representative plus one per Phase 3–6 ca
 
 Replaces the path-list body at `app.py:136-145` (D-009; also closes SEC-05 path-containment hole — server receives **bytes**, never filesystem paths).
 
-- **Request:** `multipart/form-data`; repeated `files` parts (XLSX, XLS, CSV, PDF, TXT, EML); optional `policy` field overriding the default `review_first` (D-008); max 50 files, 10 MiB/file (25 MiB for EML including ignored attachments under D-033), 100 MiB/batch → **413** `PAYLOAD_TOO_LARGE`.
+- **Request:** `multipart/form-data`; repeated `files` parts (XLSX, XLS, CSV, PDF, TXT, EML); optional `policy` field overriding the default `automatic` (D-034); max 50 files, 10 MiB/file (25 MiB for EML including ignored attachments under D-033), 100 MiB/batch → **413** `PAYLOAD_TOO_LARGE`.
 - **Response:** `202`
 
 ```json
@@ -443,7 +480,7 @@ Three state transitions with one shape (spec'd together — identical contract, 
   "watch_interval": 30,
   "autostart": false,
   "mode": "local_only",
-  "import_policy": "review_first",
+  "import_policy": "automatic",
   "config_path": "C:\\Users\\me\\AppData\\...\\config.json",
   "crm_db_path": "...", "eml_db_path": "..."
 }
@@ -597,7 +634,7 @@ sequenceDiagram
 ```
 
 - **Local-wins (D-007/STAGED §6.2):** approval fills only NULL/empty canonical fields from the staged record; populated canonical fields are never overwritten; refusals are recorded in the staged row's `conflicts` and echoed in the approve response.
-- **Smart Import variant:** when `import_policy=smart_import`, the gate runs programmatically at intake time — identical code path, no user in the loop; `review_first` (default, D-008) always lands in the queue first.
+- **Smart Import variant:** when `import_policy=smart_import`, the gate runs programmatically at intake time — identical code path, no user in the loop; `review_first` remains available to older API clients. The desktop uses `automatic` under D-034.
 - **Invariants:** intake/scan write *only* staged (§1.10); reject/dismiss leave canonical untouched; approve is idempotent.
 
 ### 5.2 Duplicate merge with before-image audit (D-014)

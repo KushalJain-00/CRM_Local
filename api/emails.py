@@ -6,7 +6,9 @@ from typing import Literal, Optional
 
 from fastapi import APIRouter, HTTPException, Query
 
+import config
 import db
+from services.approval import approve_ids
 from services import staging
 from services.adapters.eml import header_contacts
 from services.eml_processor import header_mailboxes
@@ -88,7 +90,7 @@ def _recover_recipients(con, message):
             participants.extend(header_mailboxes(role, message[column]))
     candidates = header_contacts(participants, message["file_name"])
     if not candidates:
-        return 0
+        return []
     rows = con.execute(
         "SELECT email, raw_source_data FROM staged_contacts WHERE source_email_id = ?"
         " OR id IN (SELECT staged_contact_id FROM email_staged_links WHERE email_id = ?)",
@@ -105,15 +107,16 @@ def _recover_recipients(con, message):
         except (ValueError, AttributeError, TypeError):
             pass
     if not candidates:
-        return 0
+        return []
     result = staging.stage_contacts(
         con, [vars(contact) for contact in candidates.values()], source_type="eml",
         source_file=message["file_name"], source_email_id=message["id"])
-    return result["staged"]
+    return result["ids"]
 
 
 @router.post("/emails/recover-recipients")
-def recover_recipients(after_id: int = Query(0, ge=0), size: int = Query(50, ge=1, le=100)):
+def recover_recipients(after_id: int = Query(0, ge=0), size: int = Query(50, ge=1, le=100),
+                       automatic: bool | None = None):
     """Recover only missing staged mailboxes from saved envelopes, in replay-safe batches."""
     with closing(db.connect()) as con, con:
         con.execute("BEGIN IMMEDIATE")
@@ -121,6 +124,11 @@ def recover_recipients(after_id: int = Query(0, ge=0), size: int = Query(50, ge=
             "SELECT id, file_name, to_emails, cc_emails, bcc_emails FROM eml_emails"
             " WHERE id > ? ORDER BY id LIMIT ?", (after_id, size + 1)).fetchall()
         batch = messages[:size]
-        added = sum(_recover_recipients(con, message) for message in batch)
-        return {"examined": len(batch), "staged": added, "has_more": len(messages) > size,
-                "after_id": batch[-1]["id"] if batch else after_id}
+        ids = [sid for message in batch for sid in _recover_recipients(con, message)]
+        result = {"examined": len(batch), "staged": len(ids), "has_more": len(messages) > size,
+                  "after_id": batch[-1]["id"] if batch else after_id}
+        if automatic is None:
+            automatic = config.load()["import_policy"] == "automatic"
+        if automatic:
+            result.update(approve_ids(con, ids, automatic=True))
+        return result

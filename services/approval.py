@@ -1,5 +1,8 @@
 """Canonical writes for manual and policy-driven staging approval."""
+import json
+
 import db
+from services import dedup, staging, validation
 from services.company_lookup import CompanyDirectory
 from services.keys import name_key, normalize_email, phone_key, record_keys
 from services.staging import company_only, email_roles
@@ -28,26 +31,34 @@ def _enrich_existing(con, existing_id: int, sc) -> None:
 
     Key-bearing columns are recomputed after filling so canonical rows never
     carry NULL keys for populated values."""
+    current = dict(con.execute("SELECT * FROM contacts WHERE id=?", (existing_id,)).fetchone())
+    changes = {}
+    source = staging.read_email_evidence(sc["field_evidence"])
+    proof = staging.read_email_evidence(current["field_origin"])
+    origins = staging.read_email_evidence(proof.get("field_origin"))
+    incoming = staging.read_email_evidence(source.get("field_origin"))
     for staged_col, canon_col in _CONTACT_FIELD_MAP.items():
-        val = sc[staged_col] if staged_col in sc.keys() else None
+        value = sc[staged_col]
         if staged_col == "phone_secondary":
-            val = _secondary_phone(val)
-        if val is None:
+            value = _secondary_phone(value)
+        if not value or current[canon_col]:
             continue
-        existing_val = con.execute(
-            f"SELECT {canon_col} FROM contacts WHERE id = ?", (existing_id,)).fetchone()[0]
-        if existing_val == "" or existing_val is None:
-            con.execute(f"UPDATE contacts SET {canon_col} = ? WHERE id = ?", (val, existing_id))
-    # Self-heal: canonical rows never carry NULL keys for populated values.
-    row = con.execute(
-        "SELECT name, email_primary, phone_primary, company, website FROM contacts WHERE id = ?",
-        (existing_id,)).fetchone()
-    keys = record_keys(dict(row))
-    con.execute(
-        "UPDATE contacts SET name_key = ?, email_key = ?, phone_key = ?, company_key = ?, website_key = ?"
-        " WHERE id = ?",
-        (keys["name_key"], keys["email_key"], keys["phone_key"], keys["company_key"], keys["website_key"],
-         existing_id))
+        changes[canon_col] = value
+        if canon_col in source:
+            proof[canon_col] = source[canon_col]
+        origin = incoming.get(canon_col) or incoming.get("source")
+        if origin:
+            origins[canon_col] = origin
+    if changes:
+        if origins:
+            proof["field_origin"] = origins
+        if proof:
+            changes["field_origin"] = json.dumps(proof)
+        changes["updated_at"] = db.now_iso()
+    changes.update(record_keys({**current, **changes}))
+    columns = ", ".join(f"{key} = ?" for key in changes)
+    con.execute(f"UPDATE contacts SET {columns} WHERE id = ?", [*changes.values(), existing_id])
+
 
 def _find_contact_by_identity(con, email, phone, name):
     """Shared identity lookup for approval/merge. Email matches
@@ -102,9 +113,55 @@ def _insert_contact(con, sc) -> int:
     )
     return int(cur.lastrowid)
 
-def approve_ids(con, staged_ids: list[int]) -> dict:
+def _automatic_target(con, sc):
+    """Return (eligible, existing contact). Recheck inside the write transaction.
+
+    Earlier rows of this same file may already have changed the match set.
+    Never choose arbitrarily between multiple owners of a mailbox or phone.
+    """
+    if sc["pushed_to_crm"] or sc["crm_contact_id"] or sc["import_status"] != "NOT_IMPORTED":
+        return False, None
+    if company_only(sc):
+        return not validation.validate_record(dict(sc), record_type="company"), None
+    if sc["validation_status"] != "VALID" or sc["validation_warnings"]:
+        return False, None
+    record = dict(sc)
+    record["email_primary"] = record.pop("email")
+    keys = record_keys(record)
+    if not (keys["email_key"] or keys["phone_key"]) or validation.validate_record(record):
+        return False, None
+    band, ids = staging._dedup_vs_canonical(con, record)
+    if not ids:
+        return band == dedup.UNIQUE, None
+    matches = [con.execute("SELECT * FROM contacts WHERE id=?", (cid,)).fetchone() for cid in ids]
+    if keys["email_key"]:
+        owners = [r for r in matches if normalize_email(r["email_primary"]) == keys["email_key"]]
+        if len(owners) == 1 and dedup.compare(record, dict(owners[0]))["band"] == dedup.EXACT_DUPLICATE:
+            if (keys["company_key"] and owners[0]["company_key"]
+                    and keys["company_key"] != owners[0]["company_key"]):
+                return False, None
+            # Don't add another person's phone to an existing contact.
+            if (not owners[0]["phone_key"] and keys["phone_key"]
+                    and any(r["phone_key"] == keys["phone_key"] for r in matches)):
+                return False, None
+            return True, owners[0]
+        if owners:
+            return False, None
+        # Distinct named mailbox owners may share an office switchboard.
+        if all(r["email_key"] and r["name_key"] and keys["name_key"]
+               and r["name_key"] != keys["name_key"] for r in matches):
+            return True, None
+    if len(matches) == 1 and band == dedup.EXACT_DUPLICATE:
+        match = matches[0]
+        if not (keys["email_key"] and match["email_primary"]):
+            return True, match
+    return False, None
+
+
+def approve_ids(con, staged_ids: list[int], *, automatic=False) -> dict:
     """Approve staged rows into canonical contacts. Returns per-row outcomes."""
     approved = already = failed = 0
+    created = matched = company_count = 0
     companies = CompanyDirectory(con)
     for staged_id in staged_ids:
         sc = con.execute("SELECT * FROM staged_contacts WHERE id = ?", (staged_id,)).fetchone()
@@ -114,6 +171,15 @@ def approve_ids(con, staged_ids: list[int]) -> dict:
         if sc["review_status"] == "APPROVED":
             already += 1  # replay-safe: never double-commit
             continue
+        if automatic:
+            eligible, existing = _automatic_target(con, sc)
+            if not eligible:
+                con.execute(
+                    "UPDATE staged_contacts SET review_status='NEEDS_REVIEW',"
+                    " validation_warnings=coalesce(validation_warnings, ?) WHERE id=?",
+                    (json.dumps(["Automatic import skipped: ambiguous or invalid identity"]), staged_id))
+                failed += 1
+                continue
         if company_only(sc):
             now = db.now_iso()
             company_id = companies.resolve(sc["company"], sc["website"], now=now)
@@ -127,14 +193,18 @@ def approve_ids(con, staged_ids: list[int]) -> dict:
                 " field_evidence=json_set(field_evidence, '$.company_id', ?),"
                 " reviewed_at=?, updated_at=? WHERE id=?", (company_id, now, now, staged_id))
             approved += 1
+            company_count += 1
             continue
-        existing = _find_contact_by_identity(con, sc["email"], sc["phone_primary"], sc["name"])
+        if not automatic:
+            existing = _find_contact_by_identity(con, sc["email"], sc["phone_primary"], sc["name"])
 
         if existing:
+            matched += 1
             _enrich_existing(con, existing["id"], sc)
             contact_id = existing["id"]
             import_status = "EXISTING_CONTACT_ENRICHED"
         else:
+            created += 1
             contact_id = _insert_contact(con, sc)
             import_status = "NEW_CONTACT_CREATED"
 
@@ -159,4 +229,6 @@ def approve_ids(con, staged_ids: list[int]) -> dict:
             " crm_contact_id = ?, pushed_to_crm = 1, reviewed_at = ?, updated_at = ? WHERE id = ?",
             (import_status, contact_id, now, now, staged_id))
         approved += 1
+    if automatic:
+        return {"new": created, "merged": matched, "companies": company_count, "skipped": failed + already}
     return {"approved": approved, "already_approved": already, "failed": failed}

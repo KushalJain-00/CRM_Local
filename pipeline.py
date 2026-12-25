@@ -12,8 +12,9 @@ from email.parser import BytesHeaderParser
 import config
 import db
 from services.extract import process_source
+from services.upload_queue import file_result, progress_page
 
-CRM_EXTS = (".xlsx", ".xls", ".csv", ".pdf")
+CRM_EXTS = (".xlsx", ".xls", ".csv", ".pdf", ".txt")
 EML_EXTS = (".eml",)
 # SEC-07 (D-028): the scan path had no limits at all. shortcut: files deeper
 # than MAX_SCAN_DEPTH or beyond MAX_SCAN_FILES are silently skipped — raise
@@ -26,11 +27,14 @@ class RunState:
     def __init__(self):
         self.lock = asyncio.Lock()
         self.running = False
+        self.rows = []
+        self.paused = False
+        self.error = None
         self.which = ""
         self.started_at: str | None = None
         self.finished_at: str | None = None
         self.log: deque = deque(maxlen=400)
-        self.stats = {"files": 0, "new": 0, "merged": 0, "duplicates": 0, "errors": 0}
+        self.stats = {"files": 0, "new": 0, "merged": 0, "skipped": 0, "companies": 0, "duplicates": 0, "errors": 0}
         self.watch_task: asyncio.Task | None = None
 
     def say(self, level: str, msg: str) -> None:
@@ -39,6 +43,12 @@ class RunState:
             "level": level,
             "msg": msg,
         })
+
+    def progress(self, page=1):
+        state = ("running" if self.running else "paused" if self.paused else
+                 "done" if self.started_at else "empty")
+        return {"state": state, **progress_page(self.rows, page), "total": len(self.rows), "error": self.error,
+                "started_at": self.started_at, "stats": dict(self.stats)}
 
     def snapshot(self) -> dict:
         return {
@@ -59,7 +69,10 @@ def _files(directory: str, exts: tuple[str, ...]) -> list[str]:
         return []
     found = []
     base_depth = directory.rstrip(os.sep).count(os.sep)
+    app_data = os.path.realpath(config.data_dir())
     for root, dirs, names in os.walk(directory):
+        if os.path.realpath(root) == app_data:
+            dirs[:] = [d for d in dirs if not d.startswith(("batch-", "intake-"))]
         depth = root.count(os.sep) - base_depth
         if depth < MAX_SCAN_DEPTH:
             dirs[:] = [d for d in dirs if not d.startswith(".")]
@@ -127,41 +140,59 @@ def pending_counts() -> dict:
     }
 
 
-async def scan(which: str = "all") -> dict:
+async def scan(which: str = "all", *, policy: str | None = None, watching=False) -> dict:
     """Scan 'crm', 'eml', or 'all'. Idempotent: unchanged files are skipped."""
     if STATE.lock.locked():
         return {"ok": False, "error": "a scan is already running"}
     async with STATE.lock:
         cfg = config.load()
+        previous = STATE.progress() if watching else None
+        last_rows = STATE.rows
+        last_finished = STATE.finished_at
         STATE.running = True
+        STATE.rows = []
+        STATE.paused = False
+        STATE.error = None
         STATE.which = which
         STATE.started_at = datetime.now().isoformat(timespec="seconds")
         STATE.finished_at = None
-        STATE.stats = {"files": 0, "new": 0, "merged": 0, "duplicates": 0, "errors": 0}
+        STATE.stats = {"files": 0, "new": 0, "merged": 0, "skipped": 0, "companies": 0, "duplicates": 0, "errors": 0}
         STATE.say("info", f"Scan started ({which})")
         targets = ["eml", "crm"] if which == "all" else [which]
         paused = False
         try:
+            pending = []
             for silo in targets:
                 directory = cfg["eml_dir"] if silo == "eml" else cfg["crm_dir"]
                 exts = EML_EXTS if silo == "eml" else CRM_EXTS
                 if not directory or not os.path.isdir(directory):
                     STATE.say("warn", f"{silo}: folder not set or missing — skipped")
                     continue
-                paths = _pending(directory, silo, exts)
+                paths = await asyncio.to_thread(_pending, directory, silo, exts)
+                pending.append((silo, paths))
+                STATE.rows.extend({"name": os.path.basename(path), "status": "queued"} for path in paths)
+            if not pending:
+                STATE.error = "No saved folder is available. Check the folders in Settings."
+            for silo, paths in pending:
                 STATE.say("info", f"{silo}: {len(paths)} new file(s)")
                 con = db.connect(silo)
                 try:
                     for path in paths:
+                        item = STATE.rows[STATE.stats["files"]]
+                        item["status"] = "processing"
                         STATE.stats["files"] += 1
                         try:
                             outcome = await process_source(
-                                con, path, chain=cfg.get("chain"), cfg=cfg)
+                                con, path, chain=cfg.get("chain"), cfg=cfg, policy=policy)
                             con.commit()
+                            item.update(file_result(outcome))
                             if outcome.status == "OK":
-                                STATE.stats["new"] += outcome.staged
+                                STATE.stats["new"] += outcome.imported - outcome.matched
+                                STATE.stats["merged"] += outcome.matched
+                                STATE.stats["skipped"] += outcome.skipped
+                                STATE.stats["companies"] += outcome.companies
                                 STATE.stats["duplicates"] += outcome.duplicates
-                                summary = f"{outcome.name}: {outcome.staged} contact(s) staged"
+                                summary = f"{outcome.name}: {outcome.imported} imported, {outcome.skipped} skipped"
                                 if outcome.warnings:
                                     summary += f" ({len(outcome.warnings)} warning(s))"
                                 STATE.say("ok", summary)
@@ -176,9 +207,11 @@ async def scan(which: str = "all") -> dict:
                                                     ("temporarily cooling down", "rate limited", "no provider configured"))
                                                 for failure in failures)):
                                     paused = True
+                                    item["status"] = "paused"
                                     STATE.say("warn", "AI unavailable. Resume this folder scan after recovery.")
                                     break
                         except Exception as exc:
+                            item.update(status="failed", error="Could not process this file")
                             STATE.stats["errors"] += 1
                             STATE.say("error", f"{os.path.basename(path)}: {exc}")
                             try:
@@ -195,9 +228,23 @@ async def scan(which: str = "all") -> dict:
                     break
             if not paused:
                 STATE.say("ok", "Scan finished")
+        except Exception:
+            STATE.error = "Folder scan interrupted. Check the saved folders and run the scan again."
+            STATE.say("error", STATE.error)
+            paused = True
         finally:
+            if previous and not STATE.rows and not STATE.error:
+                # An idle watch cycle should not erase the last useful result.
+                STATE.rows = last_rows
+                STATE.stats = previous["stats"]
+                STATE.started_at = previous["started_at"]
+                STATE.finished_at = last_finished
+                STATE.paused = previous["state"] == "paused"
+                STATE.error = previous["error"]
+            else:
+                STATE.paused = paused
+                STATE.finished_at = datetime.now().isoformat(timespec="seconds")
             STATE.running = False
-            STATE.finished_at = datetime.now().isoformat(timespec="seconds")
         return {"ok": True, "stats": dict(STATE.stats), "paused": paused}
 
 
@@ -207,7 +254,7 @@ async def _watch_loop() -> None:
         if not cfg.get("watch"):
             return
         try:
-            await scan("all")
+            await scan("all", policy="automatic", watching=True)
         except Exception as exc:
             STATE.say("error", f"watch: {exc}")
         await asyncio.sleep(max(10, int(cfg.get("watch_interval", 30))))

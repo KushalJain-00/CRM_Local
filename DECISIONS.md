@@ -53,3 +53,10 @@ Append-only decision register. Format: ID, date, decision, rationale, decider.
 ## EML import limits (2026-12-08)
 
 - **D-033 | Attachment-heavy mail.** Upload and folder scan accept serialized EML files up to 25 MiB. Headers, MIME framing and inline text retain the 10 MiB limit. The allowance covers ignored attachment payloads. Each upload request accepts up to 50 files and 100 MiB total. The browser batches larger selections.
+
+
+## Automatic contact imports
+
+- **D-034 | Remove the desktop review step (supersedes D-008).** At the user's request, uploads, scans, watched folders and recipient recovery save validated contacts through the existing approval service. Exact, unambiguous matches fill empty fields only. Preserve source rows, email links, validation warnings and the legacy API. Import eligible previous results only on explicit request. D-007, D-015 and the startup migration gate remain in force.
+
+- **D-035 | Desktop recovery after browser interruptions.** At the user's request, the desktop processes accepted uploads independently of Chrome and displays live file outcomes. Keep bounded batch checkpoints in existing `extraction_runs` rows and commit each result with its CRM writes. Retain unfinished upload copies locally for explicit resume or clearing. Reuse the running desktop server on relaunch. Folder scans resume through the existing file ledger. The D-032 job registry remains in memory. No startup migration or automatic provider replay is required.

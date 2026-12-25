@@ -52,6 +52,7 @@ class ExtractionResult:
     # the same rows without re-reading/re-parsing the file.
     table: dict | None = None
     error: str | None = None
+    skipped_rows: set[tuple] = field(default_factory=set)
 
 # crm-extraction.v1 / merged FIELD_KEYS → normalized-contact boundary.
 # One table, one place; every producer of contacts flows through it.

@@ -26,7 +26,7 @@ class ProviderIn(BaseModel):
 
 class ModeIn(BaseModel):
     mode: Literal["local_only", "ai_enrichment", "structured_ai"]
-    import_policy: Literal["review_first", "always_stage", "smart_import"] = "review_first"
+    import_policy: Literal["automatic", "review_first", "always_stage", "smart_import"] = "automatic"
 
 MASKED_KEY = "********"
 
@@ -76,7 +76,7 @@ async def update_settings(body: dict):
     if "mode" in updates or "import_policy" in updates:
         try:
             ModeIn(mode=updates.get("mode", cfg.get("mode", "local_only")),
-                   import_policy=updates.get("import_policy", cfg.get("import_policy", "review_first")))
+                   import_policy=updates.get("import_policy", cfg["import_policy"]))
         except ValueError:
             raise HTTPException(422, "invalid extraction mode or import policy")
     if "reliability" in updates:
@@ -219,7 +219,7 @@ async def disable_provider(provider_id: str):
 async def get_mode():
     import config
     cfg = config.load()
-    mode = {"mode": cfg.get("mode", "local_only"), "import_policy": cfg.get("import_policy", "review_first")}
+    mode = {"mode": cfg.get("mode", "local_only"), "import_policy": cfg["import_policy"]}
     if mode["mode"] == "structured_ai":
         pause = llm.provider_pause(cfg["chain"], cfg.get("reliability"))
         if pause:

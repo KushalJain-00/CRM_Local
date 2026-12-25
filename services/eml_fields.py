@@ -71,7 +71,7 @@ def header_identity(display):
     return {"name": name or None, "company": company or None, "designation": designation}
 
 
-def _labelled(line):
+def labelled_field(line):
     match = _LABEL.match(line)
     if not match:
         return None
@@ -161,7 +161,7 @@ def extract_contact_fields(parsed, *, location="Signature"):
     explicit = {}
     labelled_emails = {}
     for line in lines:
-        item = _labelled(line)
+        item = labelled_field(line)
         if item:
             field, value = item
             explicit.setdefault(field, {}).setdefault(value, line)
@@ -224,7 +224,7 @@ def extract_contact_fields(parsed, *, location="Signature"):
         fields["designation"] = header["designation"]
     if "pincode" not in explicit and fields["pincode"]:
         if not any(fields["pincode"] in line and (ADDRESS_LINE_RE.search(line)
-                   or (_labelled(line) or (None,))[0] == "address") for line in lines):
+                   or (labelled_field(line) or (None,))[0] == "address") for line in lines):
             fields["pincode"] = None
     if "website" not in explicit and parsed.has_signature:
         url = _WEB.search(zone)
@@ -269,7 +269,7 @@ def separate_contact_blocks(parsed):
         kept[start:end] = [""] * (end - start)
 
     for index, line in enumerate(lines):
-        item = _labelled(line)
+        item = labelled_field(line)
         if item:
             field, value = item
             if field == "name" and "name" in items:

@@ -29,7 +29,7 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
     options = options or {}
     results = []
     pause = None
-    counts = {"new": 0, "duplicate": 0, "merged": 0, "error": 0, "skipped": 0}
+    counts = {"new": 0, "duplicate": 0, "merged": 0, "companies": 0, "error": 0, "skipped": 0}
     total_size = 0
 
     con = db.connect("crm")
@@ -67,8 +67,11 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
 
                 if outcome.status == "OK":
                     total_contacts += outcome.staged
-                    counts["new"] += outcome.staged
-                    counts["skipped"] += outcome.needs_review
+                    counts["new"] += outcome.imported - outcome.matched
+                    counts["merged"] += outcome.matched
+                    counts["companies"] += outcome.companies
+                    counts["duplicate"] += outcome.duplicates
+                    counts["skipped"] += outcome.skipped
                     results.append({
                         "file": name,
                         "status": "OK",
@@ -76,6 +79,9 @@ async def universal_intake(files, chain=None, options=None, *, cfg=None, source_
                         "warnings": outcome.warnings,
                         "adapter": outcome.adapter,
                         "imported": outcome.imported,
+                        "matched": outcome.matched,
+                        "companies": outcome.companies,
+                        "skipped": outcome.skipped,
                     })
                 else:
                     if structured_mail:

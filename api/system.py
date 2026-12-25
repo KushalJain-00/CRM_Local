@@ -1,6 +1,6 @@
 # api/system.py — health/status/autostart routes (INTERFACE_CONTRACTS §2.1).
+import asyncio
 import os
-
 import sys
 from pathlib import Path
 
@@ -20,9 +20,9 @@ async def health():
 
 @router.get("/status")
 async def status():
-    counts = db.counts()
+    counts = await asyncio.to_thread(db.counts)
     try:
-        pending = pipeline.pending_counts()
+        pending = await asyncio.to_thread(pipeline.pending_counts)
     except Exception:
         pending = {"crm": 0, "eml": 0}
     # Never leak key material or non-serializable specs — id/name/protocol only.
