@@ -58,6 +58,14 @@ with tempfile.TemporaryDirectory() as d:
     await page.locator('#fileQueue .is-done').waitFor();
     assert.match(await page.locator('#extractResults').innerText(), /1 new/);
     await page.locator('#extractResults button').click();
+    const [emails, exportResponse] = await Promise.all([
+      page.waitForEvent('download'),
+      page.waitForResponse(r => r.url().includes('/api/contacts/export?')),
+      page.getByRole('button', { name: 'Export emails only' }).click(),
+    ]);
+    assert.equal(new URL(exportResponse.url()).searchParams.get('emails_only'), 'true');
+    assert.equal(emails.suggestedFilename(), 'emails.xlsx');
+    assert.equal(await emails.failure(), null);
     const row=page.locator('#contactsBody tr').first();
     await row.locator('[title="Open profile"]').click();
     await page.locator('#drawer').getByRole('button',{name:'Edit',exact:true}).click();

@@ -1151,9 +1151,11 @@ function changeContactsPageSize(v) {
     loadContacts();
 }
 
-async function exportContacts() {
+async function exportContacts(emailsOnly = false) {
     try {
-        const response = await fetch(API_BASE + '/api/contacts/export?' + contactQuery());
+        const query = contactQuery();
+        if (emailsOnly) query.set('emails_only', 'true');
+        const response = await fetch(API_BASE + '/api/contacts/export?' + query);
         if (!response.ok) {
             const error = await response.json();
             throw new Error(error.detail || 'Export failed');
@@ -1161,7 +1163,7 @@ async function exportContacts() {
         const url = URL.createObjectURL(await response.blob());
         const link = document.createElement('a');
         link.href = url;
-        link.download = 'contacts.xlsx';
+        link.download = emailsOnly ? 'emails.xlsx' : 'contacts.xlsx';
         link.click();
         setTimeout(() => URL.revokeObjectURL(url), 1000);
     } catch (error) {

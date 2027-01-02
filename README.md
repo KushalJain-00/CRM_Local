@@ -233,6 +233,8 @@ Export: styled Excel download, VCF/ZIP generation
   (respecting filters/selection) with formula-injection protection.
 - **Excel (.xlsx)** — styled workbook generated server-side (`export.py`),
   with the same formula-injection protection.
+- **Contacts → Export emails only** downloads `emails.xlsx` with one column
+  of unique email addresses from all matching contacts across all pages.
 
 VCF, ZIP and PDF report exports are not in this release.
 

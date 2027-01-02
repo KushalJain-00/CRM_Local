@@ -514,6 +514,15 @@ Three state transitions with one shape (spec'd together — identical contract, 
 - Soft-deleted rows excluded unless `filter=deleted_at:isnotnull` (undo screen). Replaces `{rows,total,page,size}` at `app.py:175-183` — **breaking change**, frontend updated in the same PR (§6.1 row 12).
 - **Errors:** 422 bad sort/filter/`size>200`.
 
+#### `GET /api/contacts/export`
+
+The desktop XLSX export accepts `q`, `filter`, `sort` and `dir` for all
+matching active contacts. The default remains `contacts.xlsx`. With
+`emails_only=true`, the response is `emails.xlsx`, a single **Email** column
+of sorted, normalized, unique addresses from primary and secondary fields
+and linked approved EML aliases. This mode returns 422 for zero addresses
+or more than 100,000 unique addresses.
+
 ### 4.15 `PATCH /api/contacts/{id}` (Phase 3)
 
 - **Request:** `{"fields": {"position": "Head of Purchase", "city": "Pune"}}` — keys validated against the `contacts` column allow-list → unknown key **422** `VALIDATION_ERROR` (SEC-04: today `app.py:186-197` passes `ContactIn.fields: dict` straight through; `db.update_contact` builds `f"{k}=?"` from request keys).

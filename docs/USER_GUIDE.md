@@ -104,6 +104,15 @@ records. For older AI-assisted results, reimport the source files.
 **Contacts** lists, searches, sorts and filters your CRM. Select the pencil in a row or **Edit** inside a profile, then choose **Save changes**. Deleting a contact hides it from the list. Companies are matched
 by normalized website/domain keys where possible.
 
+For a mailing list, go to **Contacts → Export emails only**. Clear the search
+and choose **All contacts** for the entire CRM, or leave a filter in place
+to export just the matching contacts across all pages.
+
+`emails.xlsx` has one **Email** column. It includes primary and alternate
+addresses and extra aliases from approved email imports. Addresses are
+lowercased, sorted and listed once. Blank and invalid entries are skipped.
+If there are more than 100,000 unique addresses, narrow the search.
+
 **Customer Profiles** shows people grouped by company.
 
 ## 7. Emails, History, Data Quality, Analytics

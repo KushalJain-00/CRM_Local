@@ -332,6 +332,10 @@
             <button type="button" class="btn btn-secondary" onclick="exportContacts()">
               <svg class="icon"><use href="#i-download"/></svg>Export Excel
             </button>
+            <button type="button" class="btn btn-secondary" onclick="exportContacts(true)"
+                    title="Download unique email addresses from all matching contacts in one Excel column">
+              <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg>Export emails only
+            </button>
           </div>
           <div class="banner error" id="contactsBanner" hidden></div>
           <div class="table-zone">

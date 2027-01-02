@@ -32,13 +32,20 @@ COLUMNS = [
 
 def contacts_to_xlsx(rows: list[dict], sheet_title: str = "Contacts", *,
                      email_sources: list[dict] | None = None) -> bytes:
-    wb = Workbook()
-    ws = wb.active
-    ws.title = sheet_title[:31]
     columns = COLUMNS if email_sources is None else [
         ("id", "ID"), *COLUMNS, ("created_at", "Created At"),
     ]
-    _write_sheet(ws, rows, columns)
+    return _workbook(sheet_title, rows, columns, email_sources)
+
+
+def emails_to_xlsx(addresses: list[str]) -> bytes:
+    return _workbook("Emails", [{"email": a} for a in addresses], [("email", "Email")])
+
+
+def _workbook(sheet_title, rows, columns, email_sources=None):
+    wb = Workbook()
+    wb.active.title = sheet_title[:31]
+    _write_sheet(wb.active, rows, columns)
     if email_sources:
         _write_sheet(wb.create_sheet("Email sources"), email_sources, EMAIL_SOURCE_COLUMNS)
     buf = io.BytesIO()

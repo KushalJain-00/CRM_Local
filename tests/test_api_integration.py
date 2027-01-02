@@ -2,11 +2,14 @@
 # SQLite database (conftest `data_dir`: monkeypatched config.data_dir + db.init(),
 # which auto-applies the migration train on non-live files).
 
+import json
 import re
+from io import BytesIO
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from openpyxl import load_workbook
 
 import db
 from app import app
@@ -103,6 +106,54 @@ def test_contacts_pagination_search_sort(data_dir):
     assert client.get("/api/contacts?dir=sideways").status_code == 422
     assert client.get("/api/contacts?page=0").status_code == 422
     assert client.get("/api/contacts?size=10000").status_code == 422
+
+
+def test_email_only_export_is_one_unique_column_across_pages(data_dir):
+    con = db.connect()
+    try:
+        first = _seed_contact(con, email_primary="  ADA@Example.com ", email_secondary="team@example.com")
+        for _ in range(25):
+            _seed_contact(con, email_primary="TEAM@example.com", email_secondary="ada@example.com")
+        _seed_contact(con, email_primary=None, email_secondary="A <a+work@example.com>; second@example.com")
+        _seed_contact(con, email_primary="bad address", email_secondary=" ")
+        _seed_contact(con, email_primary="removed@example.com", deleted_at="2026-01-03")
+        _seed_staged(con, source_type="eml", crm_contact_id=first, review_status="APPROVED",
+                     email_secondary="Team@example.com", cc_emails="other-person@example.com",
+                     field_evidence=json.dumps({"additional_emails": ["alias@example.com", "ADA@example.com"]}))
+    finally:
+        con.close()
+
+    assert client.get("/api/contacts").json()["totalPages"] == 2
+    response = client.get("/api/contacts/export?emails_only=true")
+    assert response.status_code == 200
+    assert 'filename="emails.xlsx"' in response.headers["content-disposition"]
+    book = load_workbook(BytesIO(response.content))
+    assert book.sheetnames == ["Emails"]
+    assert list(book.active.values) == [
+        ("Email",), ("a+work@example.com",), ("ada@example.com",),
+        ("alias@example.com",), ("second@example.com",), ("team@example.com",),
+    ]
+
+
+def test_email_only_export_filters_and_caps_unique_addresses(data_dir, monkeypatch):
+    con = db.connect()
+    try:
+        _seed_contact(con, name="Lee", email_primary="lee@example.com", email_secondary="LEE@example.com")
+        _seed_contact(con, name="Lee", email_primary="lee@example.com")
+        _seed_contact(con, name="Lee", email_primary="other@example.com", phone_primary=None)
+        _seed_contact(con, name="Robin", email_primary="robin@example.com", email_secondary="alt@example.com")
+    finally:
+        con.close()
+    monkeypatch.setattr("api.contacts._MAX_EXPORT_ROWS", 1)
+    url = "/api/contacts/export?emails_only=true"
+    filtered = client.get(url + "&q=Lee&filter=has_phone")
+    assert filtered.status_code == 200
+    assert list(load_workbook(BytesIO(filtered.content)).active.values) == [("Email",), ("lee@example.com",)]
+    over_limit = client.get(url + "&q=Robin")
+    assert over_limit.status_code == 422 and "Refine" in over_limit.json()["detail"]
+    empty = client.get(url + "&q=absent")
+    assert empty.status_code == 422 and "No email addresses" in empty.json()["detail"]
+
 
 def test_contacts_soft_delete_and_patch(data_dir):
     con = db.connect("crm")
